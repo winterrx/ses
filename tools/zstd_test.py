@@ -1,10 +1,14 @@
 """Zstandard test: zstd_test.py SES DIR SEED COUNT. The same log, plain and compressed in many ways,
 must give the same `ses show`. Damaged files must give exit 2 when `zstd` rejects them, and never a crash."""
-import collections, json, os, random, shutil, subprocess, sys
-ses, root, seed, count = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]); R = random.Random(seed); C = collections.Counter()
+import collections, json, os, random, re, shutil, subprocess, sys
+ses, root, seed, count = os.path.abspath(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]); R = random.Random(seed); C = collections.Counter()
 SID = "0000000-0000-4000-8000-000000000000"
 WAYS = [["-%d" % n] for n in range(1, 20)] + [["--ultra", "-22"], ["--ultra", "-20", "--long=27"], ["-3", "--long=27"], ["--fast=5"], ["--fast=100"], ["-3", "--no-check"], ["-19", "--no-check"], ["-3", "--no-compress-literals"], ["-1", "-T2", "-B65536"], ["-9", "--rsyncable"]]
 def zstd(b, way): return subprocess.run(["zstd", "-qc", *way], input=b, stdout=subprocess.PIPE, check=True).stdout
+def window(z):
+    """The largest window of one frame, as `zstd -lv` prints it."""
+    open(root + ".zst", "wb").write(z); r = subprocess.run(["zstd", "-lv", root + ".zst"], capture_output=True, text=True)
+    return max([int(m) for m in re.findall(r"Window Size:.*\((\d+) B\)", r.stdout)] or [0])
 def payload():
     kind = R.randrange(6); n = R.choice([0, 1, 50, 3000, 140000, 900000]); out = []
     alpha = {0: "a", 1: "ab", 2: "0123456789abcdef", 3: "etaoin shrdlu", 4: "".join(map(chr, range(32, 127))), 5: "xé日🚀"}[kind]
@@ -22,8 +26,10 @@ def show(name, b):
 for i in range(count):
     raw = payload(); want = show(".jsonl", raw); way = R.choice(WAYS) if i >= len(WAYS) else WAYS[i]
     if R.random() < .3:  # several frames, with a skippable one between them
-        cut = R.randrange(len(raw) + 1); z = zstd(raw[:cut], way) + b"\x5a\x2a\x4d\x18\x03\x00\x00\x00abc" + zstd(raw[cut:], R.choice(WAYS)); C["multi-frame"] += 1
-    else: z = zstd(raw, way)
+        cut = R.randrange(len(raw) + 1); parts = [zstd(raw[:cut], way), zstd(raw[cut:], R.choice(WAYS))]; z = (b"\x5a\x2a\x4d\x18\x03\x00\x00\x00abc").join(parts); C["multi-frame"] += 1
+    else: z = zstd(raw, way); parts = [z]
+    if max(map(window, parts)) > 8 << 20:  # refused with a message, to bound memory
+        C["window over 8 MiB, refused" if show(".jsonl.zst", z)[0] == 2 else "WINDOW NOT REFUSED"] += 1; continue
     ok = show(".jsonl.zst", z) == want; C["same" if ok else "DIFFERENT"] += 1
     if not ok: print("different", way, len(raw))
     for _ in range(4):

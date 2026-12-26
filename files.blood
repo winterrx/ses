@@ -3,15 +3,18 @@ namespace ses
 
 const CHUNK: u64 = 1_048_576
 /// A line longer than this is skipped and reported, to bound memory.
-const MAX_LINE: u64 = 268_435_456
-/// The same window limit as the `zstd` command without `--long`.
-const MAX_WINDOW: u64 = 134_217_728
+const MAX_LINE: u64 = 67_108_864
+/// The most that `zstd` levels up to 19 use. Codex uses 2 MiB.
+const MAX_WINDOW: u64 = 8_388_608
+/// Only one worker at a time may hold a line longer than this (see `Gate`).
+const BIG_LINE: u64 = 8_388_608
 /// Large plain files are read in parts of this size by different threads.
 const PART: u64 = 33_554_432
-/// Codex sets a file's time to the start of the last turn, not to its last record.
-/// Turns were up to 10 hours long in a sample, so 48 hours is the margin.
-const CODEX_LAG_MS: i64 = 172_800_000
-const CLAUDE_LAG_MS: i64 = 600_000
+/// Codex sets a file's time to the start of the last turn, not to its last record. The largest lag in
+/// 2,059 real files was 35 hours, so 7 days is the margin. For Claude it was 149 seconds in 2,046
+/// files, and 24 hours is the margin.
+const CODEX_LAG_MS: i64 = 604_800_000
+const CLAUDE_LAG_MS: i64 = 86_400_000
 
 @derive(Copy, Eq)
 pub enum Agent { Claude, Codex }
@@ -29,6 +32,9 @@ pub struct LogFile {
     size: u64 = 0
     mtime_ms: i64 = 0
 }
+
+/// Bounds memory: workers share one permit to hold a long line.
+pub fn new_gate() -> std.sync.Semaphore { std.sync.Semaphore.new(1) }
 
 /// No record in the file should be newer than this.
 pub fn LogFile.newest_ms(f: LogFile) -> i64 {
@@ -124,6 +130,8 @@ pub struct Reader {
     zst: std.compress.zstd.Decoder
     /// Lines over `MAX_LINE` that were skipped.
     long: u64 = 0
+    /// This reader has the permit for a long line.
+    big: bool = false
 }
 
 pub fn Reader.new() -> Reader {
@@ -133,7 +141,7 @@ pub fn Reader.new() -> Reader {
 
 /// Gives `on` all whole lines in `buf` that are complete, and keeps the rest. `seen` bytes of `buf`
 /// hold no line end. `skip` drops bytes up to the next line end. `on` answers false to stop.
-priv fn Reader.emit(mut r: Reader, mut skip: bool, mut seen: u64, on: [u8] -> bool from { on }) -> bool {
+priv fn Reader.emit(mut r: Reader, mut skip: bool, mut seen: u64, on: [u8] -> bool from { on }, gate: std.sync.Semaphore) -> bool {
     let n = r.buf.len()
     if skip {
         let nl = std.bytes.find_byte(r.buf, 0, n, '\n')
@@ -152,32 +160,55 @@ priv fn Reader.emit(mut r: Reader, mut skip: bool, mut seen: u64, on: [u8] -> bo
         let more = on(r.buf.view_range(0, whole))
         r.buf.consume(whole)
         seen = r.buf.len()
+        if seen <= BIG_LINE { r.end_big(gate) }
         return more
     }
     seen = n
+    if n > BIG_LINE && !r.big {
+        gate.acquire(1)
+        r.big = true
+    }
     if n > MAX_LINE {
         r.long += 1
         r.buf.clear()
         seen = 0
         skip = true
+        r.end_big(gate)
     }
     true
 }
 
+/// Gives the permit back, and the memory of the long line before it.
+priv fn Reader.end_big(mut r: Reader, gate: std.sync.Semaphore) {
+    if !r.big { return }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(r.buf)
+    r.buf = move rest
+    r.big = false
+    gate.release(1)
+}
+
 /// Reads the lines of `f` that start in `[from, to)` and gives them to `on` in blocks of whole lines
 /// (the last line may have no line end). `on` answers false to stop early.
-pub fn Reader.each_block(mut r: Reader, f: LogFile, from: u64, to: u64, on: [u8] -> bool from { on }) needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+pub fn Reader.each_block(mut r: Reader, f: LogFile, from: u64, to: u64, on: [u8] -> bool from { on }, gate: std.sync.Semaphore) needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
     r.buf.clear()
     let fd = std.sys.Fs.open(f.path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    if f.zst {
-        r.read_zst(fd, on)?
-    } else {
-        r.read_plain(fd, from, to, on)?
+    // Also give the permit back when reading fails or stops early.
+    try {
+        if f.zst { r.read_zst(fd, on, gate)? } else { r.read_plain(fd, from, to, on, gate)? }
+    } catch {
+        e => {
+            r.buf.clear()
+            r.end_big(gate)
+            fail e
+        }
     }
+    r.buf.clear()
+    r.end_big(gate)
 }
 
-priv fn Reader.read_plain(mut r: Reader, fd: std.os.Fd, from: u64, to: u64, on: [u8] -> bool from { on }) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Reader.read_plain(mut r: Reader, fd: std.os.Fd, from: u64, to: u64, on: [u8] -> bool from { on }, gate: std.sync.Semaphore) needs { std.sys.Fs } fails { std.sys.IoError } {
     // One byte earlier, so a line that starts exactly at `from` is found by the line end before it.
     let pos = if from > 0 { from - 1 } else { 0 }
     let skip = from > 0
@@ -188,7 +219,7 @@ priv fn Reader.read_plain(mut r: Reader, fd: std.os.Fd, from: u64, to: u64, on: 
         let n = std.sys.Fs.read_at(fd, pos, limit, mut r.buf)?
         if n == 0 { break }
         pos += n
-        if !r.emit(mut skip, mut seen, on) { return }
+        if !r.emit(mut skip, mut seen, on, gate) { return }
     }
     if to == std.u64.MAX {
         if !skip && r.buf.len() > 0 { let _ = on(r.buf) }
@@ -213,7 +244,7 @@ priv fn Reader.read_plain(mut r: Reader, fd: std.os.Fd, from: u64, to: u64, on: 
     }
 }
 
-priv fn Reader.read_zst(mut r: Reader, fd: std.os.Fd, on: [u8] -> bool from { on }) needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+priv fn Reader.read_zst(mut r: Reader, fd: std.os.Fd, on: [u8] -> bool from { on }, gate: std.sync.Semaphore) needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
     r.zst.reset()
     let pos: u64 = 0
     let skip = false
@@ -231,14 +262,14 @@ priv fn Reader.read_zst(mut r: Reader, fd: std.os.Fd, on: [u8] -> bool from { on
             r.buf = std.bytes.Bytes.from_vec(move out)
             let (ate, made) = step?
             used += ate
-            if made > 0 && !r.emit(mut skip, mut seen, on) { return }
+            if made > 0 && !r.emit(mut skip, mut seen, on, gate) { return }
             if ate == 0 && made == 0 { break }
         }
     }
     let out = std.bytes.Bytes.into_vec(std.mem.take(mut r.buf))
     let end = try r.zst.finish_reuse(mut out)
     r.buf = std.bytes.Bytes.from_vec(move out)
-    if !r.emit(mut skip, mut seen, on) { return }
+    if !r.emit(mut skip, mut seen, on, gate) { return }
     if !skip && r.buf.len() > 0 { let _ = on(r.buf) }
     let _ = end?
 }
@@ -248,43 +279,45 @@ pub fn zst_error(e: std.compress.zstd.Error) -> str {
         .Truncated => "truncated Zstandard data",
         .BadMagic => "not Zstandard data",
         .ChecksumMismatch => "Zstandard checksum mismatch",
-        .WindowTooLarge => "Zstandard window over 128 MiB",
+        .WindowTooLarge => "Zstandard window over 8 MiB",
         .UnsupportedDict | .DictMismatch => "Zstandard dictionary is not supported",
         _ => "corrupt Zstandard data",
     }
 }
 
-/// Which project a file belongs to: the first `cwd` in it, else its folder.
-pub fn Reader.project(mut r: Reader, f: LogFile) -> str needs { std.sys.Fs } {
+/// Which project a file belongs to: the first `cwd` of a record or of its payload, else its folder.
+pub fn Reader.project(mut r: Reader, f: LogFile, gate: std.sync.Semaphore) -> str needs { std.sys.Fs } {
     let found = ""
-    let left: u64 = 8
     // An unreadable file has no project here; the scan itself reports the error.
-    let done: Option<()> = try r.each_block(f, 0, std.u64.MAX) { block =>
-        found = first_cwd(block)
-        left -= 1
-        found.is_empty() && left > 0
-    }
+    let done: Option<()> = try r.each_block(f, 0, std.u64.MAX, { block =>
+        marked_lines(block, ["\"cwd\""]) { line =>
+            found = cwd_of(line)
+            found.is_empty()
+        }
+        found.is_empty()
+    }, gate)
     let _ = done
     if found.is_empty() { f.top.clone() } else { found }
 }
 
-/// The value of the first `"cwd"` key. Quotes inside JSON text are escaped, so a bare `"cwd"` is a
-/// key, or a value that is just this word: then no colon follows.
-priv fn first_cwd(block: [u8]) -> str {
-    let mark: [u8; 5] = b"\"cwd\""
-    let n = block.len()
-    let at = std.bytes.find(block, 0, n, mark)
-    while at < n {
-        let i = blanks(block, at + 5)
-        if i < n && block[i] == ':' {
-            i = blanks(block, i + 1)
-            if i < n && block[i] == '"' {
-                let text = std.bytes.Bytes.new()
-                unescape(block[i + 1..string_end(block, i + 1)], mut text)
-                if text.len() > 0 { return std.text.from_utf8_lossy(text) }
-            }
+/// Only the record itself and its `payload` name the project: a tool input can have a `cwd` too.
+priv fn cwd_of(line: [u8]) -> str {
+    try {
+        let pos: u64 = 0
+        let payload: Option<Member> = .None
+        while next_member(line, mut pos)? is .Some(m) {
+            if m.text && m.to > m.from && m.is(line, "cwd") { return text_of(line[m.from..m.to]) }
+            if payload is .None && !m.text && m.is(line, "payload") { payload = .Some(m) }
         }
-        at = std.bytes.find(block, at + 5, n, mark)
+        let .Some(p) = payload else { return "" }
+        let body: [u8] = line[p.from..p.to]
+        pos = 0
+        while next_member(body, mut pos)? is .Some(m) {
+            if m.text && m.is(body, "cwd") { return text_of(body[m.from..m.to]) }
+        }
+        ""
+    } catch {
+        // A cut line: a later one can name the project.
+        std.json.Bad { .. } => ""
     }
-    ""
 }

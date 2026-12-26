@@ -117,19 +117,121 @@ test "lines longer than a read, a part limit inside a line, and no last line end
         std.sys.Fs.write(path, data.view_of().to_vec())?
         let f = LogFile { agent: .Claude, path, stem: "a", top: "", zst: false, size: data.len() }
         let r = Reader.new()
+        let gate = new_gate()
         // Any split gives every byte once and in order.
         for step in [1u64 << 40, 300_000, 77_777, 9_973] {
             let got = std.bytes.Bytes.new()
             let from: u64 = 0
             while from < data.len() {
                 let to = if from + step >= data.len() { std.u64.MAX } else { from + step }
-                r.each_block(f, from, to) { b =>
+                r.each_block(f, from, to, { b =>
                     got.push_bytes(b)
                     true
-                }?
+                }, gate)?
                 from += step
             }
             assert got.view_of().eq(data)
+        }
+    }
+}
+
+priv fn at_ms(time: str) -> i64 { parse_ms(time) }
+
+/// Rules of 2026 for five zones. A layer cannot take the zone as a value here, so each has its own.
+priv layer LosAngeles: std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let ms = t.ns / 1_000_000
+        if ms >= at_ms("2026-03-08T10:00:00Z") && ms < at_ms("2026-11-01T09:00:00Z") { -25_200 } else { -28_800 }
+    }
+    ..
+}
+priv layer Auckland: std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let ms = t.ns / 1_000_000
+        if ms >= at_ms("2026-04-04T14:00:00Z") && ms < at_ms("2026-09-26T14:00:00Z") { 43_200 } else { 46_800 }
+    }
+    ..
+}
+priv layer Adelaide: std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let ms = t.ns / 1_000_000
+        if ms >= at_ms("2026-04-04T16:30:00Z") && ms < at_ms("2026-10-03T16:30:00Z") { 34_200 } else { 37_800 }
+    }
+    ..
+}
+priv layer Santiago: std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let ms = t.ns / 1_000_000
+        if ms >= at_ms("2026-04-05T03:00:00Z") && ms < at_ms("2026-09-06T04:00:00Z") { -14_400 } else { -10_800 }
+    }
+    ..
+}
+
+/// `--since` a date starts at `start`, and `usage` puts the instant and the one before it on two days.
+priv fn check_day(date: str, before: str, start: str) needs { std.sys.Clock, std.test.Asserts } fails { Misuse } {
+    let ms = since_ms(date, 0)?
+    let z = Zone {}
+    std.test.assert_eq("start of $date", iso(ms), start)
+    std.test.assert_eq("day at $date", z.day(ms, false), date)
+    std.test.assert_eq("day before $date", z.day(ms - 1, false), before)
+}
+
+test "local days across both clock changes" {
+    provide { std.sys.Clock.Fixed, LosAngeles } {
+        check_day("2026-03-08", "2026-03-07", "2026-03-08T08:00:00.000Z")?
+        check_day("2026-03-09", "2026-03-08", "2026-03-09T07:00:00.000Z")?
+        check_day("2026-11-01", "2026-10-31", "2026-11-01T07:00:00.000Z")?
+        check_day("2026-11-02", "2026-11-01", "2026-11-02T08:00:00.000Z")?
+    }
+    provide { std.sys.Clock.Fixed, Auckland } {
+        check_day("2026-04-05", "2026-04-04", "2026-04-04T11:00:00.000Z")?
+        check_day("2026-04-06", "2026-04-05", "2026-04-05T12:00:00.000Z")?
+        check_day("2026-09-27", "2026-09-26", "2026-09-26T12:00:00.000Z")?
+        check_day("2026-09-28", "2026-09-27", "2026-09-27T11:00:00.000Z")?
+    }
+    provide { std.sys.Clock.Fixed, Adelaide } {
+        check_day("2026-04-05", "2026-04-04", "2026-04-04T13:30:00.000Z")?
+        check_day("2026-10-04", "2026-10-03", "2026-10-03T14:30:00.000Z")?
+        check_day("2026-10-05", "2026-10-04", "2026-10-04T13:30:00.000Z")?
+    }
+}
+
+test "local days when the clock changes at midnight" {
+    provide { std.sys.Clock.Fixed, Santiago } {
+        // The day starts at 01:00, and midnight comes twice.
+        check_day("2026-09-06", "2026-09-05", "2026-09-06T04:00:00.000Z")?
+        check_day("2026-04-05", "2026-04-04", "2026-04-05T04:00:00.000Z")?
+    }
+}
+
+priv fn hidden(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_hidden(mut out, text, 0, text.len(), secrets(text))
+    std.text.from_utf8_lossy(out)
+}
+
+test "secrets are hidden and the text around them stays" {
+    assert hidden("a sk-ant-api03-Ab3xxxxxxxxxxxxxxxx b") == "a sk-[redacted] b"
+    assert hidden("postgres://bob:p4ss@db/x") == "postgres://bob:[redacted]@db/x"
+    assert hidden("Bearer abc123def, ok") == "Bearer [redacted], ok"
+    assert hidden("DB_PASSWORD='two words' x") == "DB_PASSWORD='[redacted]' x"
+    assert hidden("Password=ab.c9;Server=x") == "Password=[redacted];Server=x"
+    assert hidden("-----BEGIN PRIVATE KEY-----\nMII") == "-----BEGIN PRIVATE KEY[redacted]"
+    assert hidden("MII\n-----END PRIVATE KEY----- x") == "[redacted]-----END PRIVATE KEY----- x"
+    for same in ["", "-", "--", "-----", "://", ":", "token=", "password:", "password: string", "--token", "a://b:c", "Bearer", "secret == other9999"] {
+        assert hidden(same) == same
+    }
+}
+
+test "secrets survives any cut of a text" {
+    let text: str = "x\\nsk-ant-api03-Ab3 \\\"password\\\":\\\"p9999\\\" a://u:p@h --token 'z1z1z1z1z' -----BEGIN PRIVATE KEY----- -----END PRIVATE KEY----- Bearer 12345678 eyJa.b.c"
+    for from in 0..text.len() {
+        for to in from..text.len() + 1 {
+            let last: u64 = 0
+            for s in secrets(text[from..to]) {
+                assert s.from >= last && s.from <= s.to && s.to <= to - from
+                last = s.to
+            }
         }
     }
 }

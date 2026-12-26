@@ -27,6 +27,8 @@ const HELP: str = """
 
     All commands
       --json                     search and show: one object a line; usage: one object
+      --no-redact                print secrets too; by default common shapes of keys, tokens
+                                 and passwords are replaced by [redacted] (best effort)
       --threads N                default: the number of processors, 8 at most
       --exhaustive               read every file, also if its date says it is too old
       --claude-dir DIR           default $$CLAUDE_CONFIG_DIR/projects or ~/.claude/projects
@@ -53,11 +55,15 @@ struct Cli {
     by: By = .Day
     utc: bool = false
     json: bool = false
+    redact: bool = true
     threads: u64 = 0
     exhaustive: bool = false
     claude_dir: str = ""
     codex_dir: str = ""
 }
+
+/// Everything for stderr goes through here: names and arguments can hold control characters.
+priv fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(clean(text, true)) }
 
 priv fn bad(why: str) -> Misuse { Misuse { why: why.clone() } }
 
@@ -86,6 +92,7 @@ pub fn parse_args(args: Vec<str>) -> Cli fails { Misuse } {
         let flag = true
         match arg {
             "--json" => { c.json = true }
+            "--no-redact" => { c.redact = false }
             "--tail" => { c.tail = true }
             "--utc" => { c.utc = true }
             "--exhaustive" => { c.exhaustive = true }
@@ -163,10 +170,7 @@ pub fn since_ms(text: str, now_ms: i64) -> i64 needs { std.sys.Clock } fails { M
         if n > 10 { return std.time.parse_rfc3339(text)?.ns / 1_000_000 }
         let days = std.time.days_from_civil(std.time.parse_date(text)?)
         if days < -100_000 || days > 100_000 { fail bad(wrong) }
-        let utc = days * 86_400_000
-        // The offset at that date, not today's: they differ across daylight saving time.
-        let offset = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: utc * 1_000_000 })? } catch { std.sys.IoError { .. } => 0 }
-        utc - offset / 1_000_000
+        local_midnight(days)
     } catch {
         std.Malformed { .. } => fail bad(wrong),
         u => fail u,
@@ -184,13 +188,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     provide { std.tasks.PoolTasks } {
         try { run(std.os.args())? } catch {
             Misuse { why } => {
-                std.sys.Stdio.eprintln("ses: $why. See ses --help.")
+                note("ses: $why. See ses --help.")
                 2
             }
             // The reader of a pipe, such as head, went away: not an error.
             std.sys.IoError { kind, .. } if kind is .BrokenPipe => 0,
             std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln("ses: input or output failed: $path")
+                note("ses: input or output failed: $path")
                 2
             }
         }
@@ -229,14 +233,19 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs,
         "show" => run_show(c, files, operand, mut errors)?,
         _ => run_usage(c, files, since, mut errors)?,
     }
-    for e in errors { std.sys.Stdio.eprintln("ses: $e") }
+    for e in errors { note("ses: $e") }
     if errors.is_empty() { status } else { 2 }
 }
 
 /// Lines that are not JSON are normal at the end of a log in use; many of them are worth a note.
 priv fn note_lines(bad_lines: u64, long_lines: u64) needs { std.sys.Stdio } {
-    if bad_lines > 0 { std.sys.Stdio.eprintln("ses: note: skipped $bad_lines line(s) that are not valid JSON") }
-    if long_lines > 0 { std.sys.Stdio.eprintln("ses: note: skipped $long_lines line(s) over 256 MiB") }
+    if bad_lines > 0 { note("ses: note: skipped $bad_lines line(s) that are not valid JSON") }
+    if long_lines > 0 { note("ses: note: skipped $long_lines line(s) over 64 MiB") }
+}
+
+/// The time of a file is only a hint, so say when it decided something.
+priv fn note_skipped(files: u64) needs { std.sys.Stdio } {
+    if files > 0 { note("ses: note: $files file(s) not read, because their file time is too old (--exhaustive reads all)") }
 }
 
 priv fn run_search(c: Cli, files: Vec<LogFile>, query: str, since: i64, mut errors: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -248,38 +257,45 @@ priv fn run_search(c: Cli, files: Vec<LogFile>, query: str, since: i64, mut erro
         since_ms: since,
         limit: c.limit,
         exhaustive: c.exhaustive,
+        redact: c.redact,
         threads: c.threads,
     })
     errors.append_move(std.mem.take(mut found.errors))
     let r = Reader.new()
+    let gate = new_gate()
     let out = std.bytes.Bytes.new()
     let projects: Map<u64, str> = Map.new()
     for h in found.hits {
         let f = files[h.file]
-        if !projects.contains(h.file) { projects.insert(h.file, r.project(f)) }
+        if !projects.contains(h.file) { projects.insert(h.file, r.project(f, gate)) }
         let project = projects.lookup(h.file) ?? ""
         if c.json {
             out.push_str("{\"time\":\"${iso(h.ms)}\",\"agent\":\"${f.agent.name()}\",\"project\":")
-            std.json.push_str(mut out, project)
+            push_json(mut out, project)
             out.push_str(",\"session\":")
-            std.json.push_str(mut out, f.session())
+            push_json(mut out, f.session())
             out.push_str(",\"role\":\"${h.role.name()}\",\"snippet\":")
-            std.json.push_str(mut out, h.snippet)
+            push_json(mut out, h.snippet)
             out.push_str(",\"file\":")
-            std.json.push_str(mut out, f.path)
+            push_json(mut out, f.path)
             out.push_str("}\n")
         } else {
             out.push_str("${local_text(h.ms)}  ${f.agent.name()}  ")
             push_clean(mut out, last_name(project), true)
-            out.push_str("  ${f.session()}  ${h.role.name()}  ")
+            out.push_str("  ")
+            push_clean(mut out, f.session(), true)
+            out.push_str("  ${h.role.name()}  ")
             out.push_str(h.snippet)
             out.push_byte('\n')
         }
     }
     std.sys.Stdio.write_out(out)?
     if c.limit > 0 && found.matches > found.hits.len() {
-        std.sys.Stdio.eprintln("ses: showing the newest ${found.hits.len()}; there are more (--limit 0 for all)")
+        note("ses: showing the newest ${found.hits.len()}; there are more (--limit 0 for all)")
     }
+    let seen: Set<u64> = Set.new()
+    for i in found.skipped { let _ = seen.insert(i) }
+    note_skipped(seen.len())
     note_lines(found.bad_lines, found.long_lines)
     if found.hits.is_empty() { 1 } else { 0 }
 }
@@ -296,28 +312,28 @@ pub fn last_name(path: str) -> str {
 priv fn run_show(c: Cli, files: Vec<LogFile>, id: str, mut errors: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let at = find_session(files, id)
     if at.is_empty() {
-        std.sys.Stdio.eprintln("ses: no session '$id'")
+        note("ses: no session '$id'")
         return 1
     }
     if at.len() > 1 {
-        std.sys.Stdio.eprintln("ses: '$id' matches ${at.len()} sessions:")
-        for i in 0..std.num.min(at.len(), 10) { std.sys.Stdio.eprintln("  ${files[at[i]].session()}  ${files[at[i]].path}") }
+        note("ses: '$id' matches ${at.len()} sessions:")
+        for i in 0..std.num.min(at.len(), 10) { note("ses:   ${files[at[i]].session()}  ${files[at[i]].path}") }
         return 2
     }
     let f = files[at[0]]
-    let shown = show(f, ShowOptions { max_bytes: c.max_bytes, max_tool: c.max_tool, tail: c.tail, json: c.json, role: c.role })
     if !c.json {
         let r = Reader.new()
         let head = std.bytes.Bytes.new()
-        push_clean(mut head, "${f.agent.name()}  ${r.project(f)}  ${f.session()}", true)
+        push_clean(mut head, "${f.agent.name()}  ${r.project(f, new_gate())}  ${f.session()}", true)
         head.push_str("\n\n")
         std.sys.Stdio.write_out(head)?
     }
+    let shown = show(f, ShowOptions { max_bytes: c.max_bytes, max_tool: c.max_tool, tail: c.tail, json: c.json, redact: c.redact, role: c.role })?
     std.sys.Stdio.write_out(shown.text)?
-    if shown.cut { std.sys.Stdio.eprintln("ses: output is cut at ${c.max_bytes} bytes (--max-bytes 0 for all, --tail for the end)") }
+    if shown.cut { note("ses: output is cut at ${c.max_bytes} bytes (--max-bytes 0 for all, --tail for the end)") }
     if !shown.error.is_empty() { errors.push(shown.error.clone()) }
-    note_lines(shown.bad_lines, 0)
-    if shown.text.is_empty() { 1 } else { 0 }
+    note_lines(shown.bad_lines, shown.long_lines)
+    if !shown.any { 1 } else { 0 }
 }
 
 priv fn run_usage(c: Cli, files: Vec<LogFile>, since: i64, mut errors: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -342,6 +358,7 @@ priv fn run_usage(c: Cli, files: Vec<LogFile>, since: i64, mut errors: Vec<str>)
         push_row(mut out, wide, "total", cells(u.total))
     }
     std.sys.Stdio.write_out(out)?
+    note_skipped(u.skipped)
     note_lines(u.bad_lines, u.long_lines)
     if u.rows.is_empty() { 1 } else { 0 }
 }
@@ -375,6 +392,6 @@ priv fn push_row(mut out: std.bytes.Bytes, wide: u64, key: str, values: Vec<str>
 
 priv fn push_row_json(mut out: std.bytes.Bytes, r: Row) {
     out.push_str("{\"key\":")
-    std.json.push_str(mut out, r.key)
+    push_json(mut out, r.key)
     out.push_str(",\"input\":${r.tokens.input},\"cache_write\":${r.tokens.cache_write},\"cache_read\":${r.tokens.cache_read},\"output\":${r.tokens.output},\"total\":${r.tokens.total()},\"answers\":${r.answers}}")
 }

@@ -11,7 +11,9 @@ One native program for Windows and Linux. It only reads: no index, no cache, no 
 `ses --help` lists all options. `search` prints local time, agent, project, session id, role and a snippet, newest first.
 Exit status: 0 found, 1 nothing found, 2 wrong use or a file that could not be read (the other files are still used).
 
-**Transcripts can contain secrets, and `ses` prints what it finds.** It does not hide them.
+## Secrets
+Transcripts can contain secrets. `search` and `show` replace common shapes with `[redacted]`: provider API keys, GitHub, GitLab, Slack and AWS tokens, JWTs, private key blocks, `Bearer` and `Basic` values, passwords in URLs, and values after names such as `password`, `client_secret` or `api_key`.
+**This is best effort.** A secret without a known shape or name is printed. Do not publish the output without reading it. `--no-redact` turns this off. A search for a secret value still finds its record.
 
 ## Build
 Blood 0.0.23 and Clang 16 or newer:
@@ -23,12 +25,15 @@ Blood 0.0.23 and Clang 16 or newer:
 Needs Python 3 and `zstd`; `bench.sh` also needs Linux, `rg`, `hyperfine` and `ccusage`. The corpus is synthetic.
 
     python3 tools/gen.py out/w1 --mb 2 --seed 1 --weird && python3 tools/diff.py ./ses out/w1
+    python3 tools/regress.py ./ses
     python3 tools/zstd_test.py ./ses out/z1 1 45
     python3 tools/gen.py out/bench --mb 400 --seed 11 && bash tools/bench.sh search out/bench
 
 ## Limits
-- Needs a CPU with AVX2. macOS code is generated, but was not linked or run.
-- To skip old files it trusts the file time with a margin (48 h Codex, 10 min Claude). A single Codex turn longer than that can be missed; use `--exhaustive`.
+- On x86-64 it needs an x86-64-v3 CPU (AVX2). The reviewer built and tested it on macOS arm64 at commit 6ef8098; later commits were not run there.
+- To skip old files it trusts the file time with a margin (7 days Codex, 24 h Claude). It prints a note when it skipped files; `--exhaustive` reads all.
+- A line over 64 MiB is skipped, and a Zstandard window over 8 MiB is refused (`zstd` levels 20 to 22 or `--long`), both with a message. Codex uses 2 MiB.
+- Control characters and colour codes are removed from all output, also from `--json`.
 - A forked or resumed session repeats messages of its parent, so `search` can show the same text for both.
-- `show` treats a tool string that is a JSON object as its strings, without the keys.
+- `show` treats a tool string that is a JSON object as its strings, without the keys (`--no-redact` does not change this).
 - Rules and left-out records: [DESIGN.md](DESIGN.md). Measurements: [RESULTS.md](RESULTS.md).

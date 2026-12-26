@@ -188,11 +188,68 @@ pub fn hex4(d: [u8], at: u64) -> Option<u32> {
     .Some(v)
 }
 
-/// Whether the `\uXXXX` at `at` can be a character of the text.
+/// Whether the `\u` at `at` can be part of the text. Besides characters of the text, an escaped
+/// ASCII letter, digit or backslash counts: no usual writer makes one, and with JSON inside JSON it can
+/// be a part of another escape (`\\\u00750065` is `\\u0065`, which is `e`).
 priv fn Needle.escape_fits(n: Needle, d: [u8], at: u64) -> bool {
-    let .Some(v) = hex4(d, at + 2) else { return false }
+    let .Some(v) = hex4(d, at + 2) else { return broken_escape(d, at + 2) }
     if v >= 0xd800 && v < 0xe000 { return n.astral || n.chars.contains(0xfffd) }
-    n.chars.contains(if n.fold { fold_scalar(v) } else { v })
+    plain_escaped(v) || n.chars.contains(if n.fold { fold_scalar(v) } else { v })
+}
+
+/// The hex digits at `at` are cut by another escape, which can hold the rest of them.
+priv fn broken_escape(d: [u8], at: u64) -> bool {
+    let end = std.num.min(at + 4, d.len())
+    std.bytes.find_byte(d, std.num.min(at, end), end, '\\') < end
+}
+
+priv fn plain_escaped(v: u32) -> bool {
+    if v == 92 || v == 95 { return true }
+    v < 128 && ((v >= 48 && v <= 57) || (v | 32 >= 97 && v | 32 <= 122))
+}
+
+/// The first `\u` at or after `from` that `fits`, or `d.len()`.
+priv fn next_escape(d: [u8], from: u64, fits: u64 -> bool from { fits }) -> u64 {
+    let mark: [u8; 2] = b"\\u"
+    let at = from
+    loop {
+        at = std.bytes.find(d, at, d.len(), mark)
+        if at >= d.len() || fits(at) { break at }
+        at += 2
+    }
+}
+
+priv fn hides_letter(d: [u8], at: u64) -> bool {
+    if hex4(d, at + 2) is .Some(v) { plain_escaped(v) } else { false }
+}
+
+/// Gives `line` each line of `d` that can hold one of `marks` (JSON keys or values made of ASCII
+/// letters), also when it is written with escapes. `line` answers false to stop.
+pub fn marked_lines(d: [u8], marks: Vec<str>, line: [u8] -> bool from { line }) {
+    let n = d.len()
+    let at: Vec<u64> = [std.bytes.find(d, 0, n, m) for m in marks]
+    let esc = next_escape(d, 0) { at => hides_letter(d, at) }
+    let from: u64 = 0
+    loop {
+        if esc < from { esc = next_escape(d, from) { at => hides_letter(d, at) } }
+        let first = esc
+        for k in 0..at.len() {
+            if at[k] < from { at[k] = std.bytes.find(d, from, n, marks[k]) }
+            first = std.num.min(first, at[k])
+        }
+        if first >= n { return }
+        let start = if std.bytes.rfind_byte(d[from..first], '\n') is .Some(nl) { from + nl + 1 } else { from }
+        let end = std.bytes.find_byte(d, first, n, '\n')
+        if !line(d[start..end]) || end >= n { return }
+        from = end + 1
+    }
+}
+
+/// Whether `hay` holds the text. An empty text is in everything.
+pub fn Needle.is_in(n: Needle, hay: str) -> bool {
+    if n.text.is_empty() { return true }
+    let scratch = std.bytes.Bytes.new()
+    n.find_in(hay, mut scratch).is_some()
 }
 
 /// Walks raw lines that can hold the text. `anchor_at` and `escape_at` are the next places found.
@@ -211,14 +268,7 @@ pub fn Needle.next_candidate(n: Needle, d: [u8], from: u64, mut p: Probe) -> u64
     if n.anchor.is_empty() { return from }
     if !p.primed || p.anchor_at < from { p.anchor_at = find_fold(d, from, end, n.anchor, n.fold) }
     if !p.primed || p.escape_at < from {
-        let at = from
-        let mark: [u8; 2] = b"\\u"
-        loop {
-            at = std.bytes.find(d, at, end, mark)
-            if at >= end || n.escape_fits(d, at) { break }
-            at += 2
-        }
-        p.escape_at = at
+        p.escape_at = next_escape(d, from) { at => n.escape_fits(d, at) }
     }
     p.primed = true
     std.num.min(p.anchor_at, p.escape_at)

@@ -13,7 +13,7 @@ def same(name, x, y):
     checks += 1
     if x != y: bad += 1; print("DIFF", name, "ses", len(x), "oracle", len(y), "only ses", str(list((collections.Counter(x) - collections.Counter(y)).items())[:2])[:300], "only oracle", str(list((collections.Counter(y) - collections.Counter(x)).items())[:2])[:300])
 def hits(*a): return [(oracle.ms(h["time"]), h["session"], h["role"]) for h in map(json.loads, run("search", "--json", *a).split("\n")[:-1])]
-QS = ["needle", "zebra-quartz", 'said "needle', "path\\to\\needle", "src/needle/", "\\", '"', "/", "éclair", "ÉCLAIR", "日本", "привет", "🚀", "K", "k", "\n    return", "tab\there", "red\x1b[0m", "\\u0041", "\u2028", "Bash", "shell", "why", "bmVlZGxl", "nothing-like-this", "e", "queue w", "a" * 300]
+QS = ["needle", '"needle"', '\\"', "zebra-quartz", 'said "needle', "path\\to\\needle", "src/needle/", "\\", '"', "/", "éclair", "ÉCLAIR", "日本", "привет", "🚀", "K", "k", "\n    return", "tab\there", "red\x1b[0m", "\\u0041", "\u2028", "Bash", "shell", "why", "bmVlZGxl", "nothing-like-this", "e", "queue w", "a" * 300]
 total = 0
 def query(q):
     out = []
@@ -39,11 +39,16 @@ for since in (None, "2026-11-20T00:00:00Z"):
             for i, n in enumerate((*e[3], 1)): g[key(e)][i] += n
         o = json.loads(run("usage", "--utc", "--json", "--by", by, *(["--since", since] if since else [])))
         same(("usage", by, since), sorted((r["key"], r["input"], r["cache_write"], r["cache_read"], r["output"], r["answers"]) for r in o["rows"]), sorted((k, *v) for k, v in g.items()))
+top = {sid: (cwd, folder) for (_, sid, cwd, _), folder in zip(C, oracle.folders(root))}
+for want in ("ΔΈΛΤΑ", "gamma r", "alpha", "-code-", "nowhere"):
+    ok = lambda s: any(oracle.fold(want) in oracle.fold(x) for x in top[s])
+    same(("project", want), sorted(hits("--limit", "0", "--project", want, "--", "return")), [h for h in oracle.search(P, "return") if ok(h[1])])
+    same(("usage of project", want), [json.loads(run("usage", "--json", "--project", want))["total"]["answers"]], [sum(ok(e[4]) for e in U)])
 for agent, sid, _, recs in C[:25]:
     want = []
     for o in recs:
         ps = [p for p in oracle.pieces(agent, o, True) if p[1]]
-        for role, g in itertools.groupby(ps, lambda p: p[0]): want.append((oracle.ms(o["timestamp"]), role, "\n".join(p[1] for p in g)))
-    got = [json.loads(l) for l in run("show", sid, "--json", "--max-bytes", "0", "--max-tool", "0").split("\n")[:-1]]
+        for role, g in itertools.groupby(ps, lambda p: p[0]): want.append((oracle.ms(o["timestamp"]), role, "\n".join(oracle.clean(p[1]) for p in g)))
+    got = [json.loads(l) for l in run("show", sid, "--json", "--max-bytes", "0", "--max-tool", "0", "--no-redact").split("\n")[:-1]]
     same(("show", sid), [(oracle.ms(g["time"]), g["role"], g["text"]) for g in got], want)
 print("files", len(C), "checks", checks, "expected hits", total, "answers", len(U), "differences", bad); sys.exit(bad > 0)

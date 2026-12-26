@@ -10,6 +10,7 @@ pub struct ShowOptions {
     /// Show the end of the session and not its start.
     tail: bool = false
     json: bool = false
+    redact: bool = true
     role: Option<Role> = .None
 }
 
@@ -25,19 +26,30 @@ pub fn find_session(files: Vec<LogFile>, id: str) -> Vec<u64> {
     if exact.is_empty() { near } else { exact }
 }
 
-pub struct Shown { text: std.bytes.Bytes, cut: bool = false, bad_lines: u64 = 0, error: str = "" }
+/// `text` is what was not printed yet: without a size cap, `show` prints as it goes.
+pub struct Shown { text: std.bytes.Bytes, cut: bool = false, any: bool = false, bad_lines: u64 = 0, long_lines: u64 = 0, error: str = "" }
 
-pub fn show(f: LogFile, o: ShowOptions) -> Shown needs { std.sys.Fs, std.sys.Clock } {
+pub fn show(f: LogFile, o: ShowOptions) -> Shown needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let r = Reader.new()
     let sink = Sink { want: o.role }
     let res = Shown { text: std.bytes.Bytes.new() }
+    let gate = new_gate()
+    let output: Option<std.sys.IoError> = .None
     try {
-        r.each_block(f, 0, std.u64.MAX) { block =>
+        r.each_block(f, 0, std.u64.MAX, { block =>
             let at: u64 = 0
             while at < block.len() {
                 let end = std.bytes.find_byte(block, at, block.len(), '\n')
                 show_line(mut sink, f.agent, block[at..end], o, mut res)
                 at = end + 1
+                if o.max_bytes == 0 && res.text.len() >= CHUNK {
+                    let sent = try std.sys.Stdio.write_out(res.text)
+                    res.text.clear()
+                    if sent is .Err(e) {
+                        output = .Some(e.clone())
+                        return false
+                    }
+                }
                 if o.max_bytes == 0 || res.text.len() <= o.max_bytes { continue }
                 res.cut = true
                 if !o.tail {
@@ -48,11 +60,13 @@ pub fn show(f: LogFile, o: ShowOptions) -> Shown needs { std.sys.Fs, std.sys.Clo
                 if res.text.len() > o.max_bytes * 2 { drop_front(mut res.text, o) }
             }
             true
-        }?
+        }, gate)?
     } catch {
         std.sys.IoError { .. } => { res.error = "cannot read ${f.path}" }
         e => { res.error = "${f.path}: ${zst_error(e)}; showing the part before it" }
     }
+    if output is .Some(e) { fail e.clone() }
+    res.long_lines = r.long
     if o.tail && o.max_bytes > 0 && res.text.len() > o.max_bytes { drop_front(mut res.text, o) }
     res
 }
@@ -72,7 +86,7 @@ priv fn drop_front(mut text: std.bytes.Bytes, o: ShowOptions) {
 }
 
 priv fn show_line(mut s: Sink, agent: Agent, line: [u8], o: ShowOptions, mut res: Shown) needs { std.sys.Clock } {
-    if line.is_empty() { return }
+    if std.bytes.trim_ascii(line).is_empty() { return }
     s.out.clear()
     s.pieces.clear()
     let ms = try { s.line(agent, line)? } catch {
@@ -91,6 +105,7 @@ priv fn show_line(mut s: Sink, agent: Agent, line: [u8], o: ShowOptions, mut res
         } else {
             res.text.push_str("[${local_text(t)}] ${role.name()}\n")
         }
+        res.any = true
         let body = std.bytes.Bytes.new()
         while i < s.pieces.len() && s.pieces[i].role == role {
             let piece = s.pieces[i]
@@ -99,7 +114,13 @@ priv fn show_line(mut s: Sink, agent: Agent, line: [u8], o: ShowOptions, mut res
             let d: [u8] = s.out.view_range(piece.from, piece.to)
             let end = char_floor(d, max)
             if !body.is_empty() { body.push_byte('\n') }
-            if o.json { body.push_bytes(d[0..end]) } else { push_clean(mut body, d[0..end], false) }
+            // Look a little past the cut, so a secret that the cut would split is still found.
+            let (_, near) = around(d, end, end)
+            let safe = std.bytes.Bytes.new()
+            push_clean(mut safe, d[0..end], false)
+            let to = safe.len()
+            push_clean(mut safe, d[end..near], false)
+            push_hidden(mut body, safe, 0, to, if o.redact { secrets(safe) } else { [] })
             if end < all { body.push_str(" ...[${all - end} more bytes]") }
             i += 1
         }
