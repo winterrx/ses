@@ -64,51 +64,65 @@ pub struct Roots { claude: str, codex: str, agent: Option<Agent> = .None }
 
 /// Lists the logs under `root`. Links to folders are followed (old logs are often moved to another
 /// drive, with a link in their place), each target once, so a loop ends. `linked` is set by a link.
-priv fn collect(root: str, agent: Agent, mut out: Vec<LogFile>, mut errors: Vec<str>, mut linked: bool) needs { std.sys.Fs } {
+priv fn collect(root: str, agent: Agent, threads: u64, mut out: Vec<LogFile>, mut errors: Vec<str>, mut linked: bool) needs { std.sys.Fs, std.tasks.Tasks } {
     let followed: Set<str> = Set.new()
-    let stack: Vec<(str, str)> = [(root.clone(), "")]
-    while (try stack.pop()).ok() is .Some(item) {
-        let (dir, top) = item
-        let entries = try { std.sys.Fs.list(dir)? } catch {
-            std.sys.IoError { kind, .. } => {
-                if !(kind is .NotFound && dir == root) { errors.push("cannot list $dir") }
-                continue
+    // One level of folders at a time: the listing is parallel, and what it says is handled in order.
+    let level: Vec<(str, str)> = [(root.clone(), "")]
+    while !level.is_empty() {
+        let listed = std.tasks.for_n_bounded(level.len(), threads) { i => try std.sys.Fs.list(level[i].0) }
+        let below: Vec<(str, str)> = []
+        for i in 0..level.len() {
+            let dir = level[i].0.clone()
+            let top = level[i].1.clone()
+            match listed[i] {
+                .Ok(entries) => add_entries(dir, top, entries, agent, mut followed, mut below, mut out, mut errors, mut linked),
+                .Err(e) => {
+                    if !(e.kind is .NotFound && dir == root) { errors.push("cannot list $dir") }
+                }
             }
         }
-        let names: Set<str> = Set.new()
+        level = move below
+    }
+}
+
+/// Sorts the entries of one folder into logs and folders for the next level.
+priv fn add_entries(dir: str, top: str, entries: Vec<std.sys.DirEntry>, agent: Agent, mut followed: Set<str>, mut below: Vec<(str, str)>, mut out: Vec<LogFile>, mut errors: Vec<str>, mut linked: bool) needs { std.sys.Fs } {
+    // While Codex compresses a log, both forms exist: read the plain one.
+    let plain: Set<str> = Set.new()
+    if agent == .Codex {
         for e in entries {
-            if e.name.ends_with(".jsonl") { let _ = names.insert(e.name.clone()) }
+            if e.name.ends_with(".jsonl") { let _ = plain.insert(e.name.clone()) }
         }
-        for e in entries {
-            let path = std.path.join(dir, e.name)
-            let kind = e.kind
-            if kind != .Dir && kind != .File {
-                linked = true
-                // The target must be there: a link to a drive that is away would hide logs without a word.
-                kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind } catch {
-                    std.sys.IoError { .. } => {
-                        errors.push("cannot follow the link $path")
-                        continue
-                    }
-                }
-                if kind == .Dir {
-                    let target = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
-                    if !followed.insert(target) { continue }
+    }
+    for e in entries {
+        let zst = agent == .Codex && e.name.ends_with(".jsonl.zst")
+        let log = zst || e.name.ends_with(".jsonl")
+        if e.kind == .File && !log { continue }
+        let path = std.path.join(dir, e.name)
+        let kind = e.kind
+        if kind != .Dir && kind != .File {
+            linked = true
+            // The target must be there: a link to a drive that is away would hide logs without a word.
+            kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind } catch {
+                std.sys.IoError { .. } => {
+                    errors.push("cannot follow the link $path")
+                    continue
                 }
             }
             if kind == .Dir {
-                stack.push((path, if top.is_empty() { e.name.clone() } else { top.clone() }))
-                continue
+                let target = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+                if !followed.insert(target) { continue }
             }
-            if kind != .File { continue }
-            let zst = agent == .Codex && e.name.ends_with(".jsonl.zst")
-            if !zst && !e.name.ends_with(".jsonl") { continue }
-            let cut: u64 = if zst { 10 } else { 6 }
-            let stem = e.name[0..e.name.len() - cut].clone()
-            // While Codex compresses a log, both forms exist: read the plain one.
-            if zst && names.contains("$stem.jsonl") { continue }
-            out.push(LogFile { agent, path, stem, top: top.clone(), zst })
         }
+        if kind == .Dir {
+            below.push((path, if top.is_empty() { e.name.clone() } else { top.clone() }))
+            continue
+        }
+        if kind != .File || !log { continue }
+        let cut: u64 = if zst { 10 } else { 6 }
+        let stem = e.name[0..e.name.len() - cut].clone()
+        if zst && plain.contains("$stem.jsonl") { continue }
+        out.push(LogFile { agent, path, stem, top: top.clone(), zst })
     }
 }
 
@@ -116,8 +130,8 @@ priv fn collect(root: str, agent: Agent, mut out: Vec<LogFile>, mut errors: Vec<
 pub fn discover(roots: Roots, threads: u64, mut errors: Vec<str>) -> Vec<LogFile> needs { std.sys.Fs, std.tasks.Tasks } {
     let files: Vec<LogFile> = []
     let linked = false
-    if roots.agent != .Some(Agent.Codex) { collect(roots.claude, .Claude, mut files, mut errors, mut linked) }
-    if roots.agent != .Some(Agent.Claude) { collect(roots.codex, .Codex, mut files, mut errors, mut linked) }
+    if roots.agent != .Some(Agent.Codex) { collect(roots.claude, .Claude, threads, mut files, mut errors, mut linked) }
+    if roots.agent != .Some(Agent.Claude) { collect(roots.codex, .Codex, threads, mut files, mut errors, mut linked) }
     if files.is_empty() { return files }
     let stats = std.tasks.for_n_bounded(files.len(), threads) { i =>
         try {
