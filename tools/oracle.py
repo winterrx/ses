@@ -55,15 +55,16 @@ def pieces(agent, o, shown=False):
         if t in ("user", "assistant"): yield from content(o["message"]["content"], t, shown)
         elif t == "attachment" and o["attachment"]["type"] == "queued_command": yield from content(o["attachment"]["prompt"], "user", shown)
     elif t == "response_item":
-        p = o["payload"]; k = p["type"]
+        p = o["payload"]; k = p.get("type", "")
         if k == "message" and p["role"] in ("user", "assistant"): yield from content(p["content"], p["role"], shown)
-        elif k == "reasoning": yield from content(p["summary"], "assistant", shown); yield from content(p["content"], "assistant", shown)
+        elif k == "reasoning": yield from content(p.get("summary"), "assistant", shown); yield from content(p.get("content"), "assistant", shown)
+        elif k == "agent_message": yield from content(p.get("content"), "assistant", shown)
         elif k.endswith("_call"):
-            yield "tool", p["name"]
-            for key in ("arguments", "input"):
+            if isinstance(p.get("name"), str): yield "tool", p["name"]
+            for key in ("arguments", "input", "action"):
                 if key in p:
                     for s in deep(p[key], shown): yield "tool", s
-        elif k.endswith("_output"):
+        elif k.endswith("_output") and "output" in p:
             if isinstance(p["output"], str):
                 for s in deep(p["output"], shown): yield "tool", s
             else: yield from content(p["output"], "tool", shown)
@@ -93,8 +94,8 @@ def usage(corpus):
                     m = o["message"]; u = m["usage"]; put(m["id"], ms(o["timestamp"]), m["model"], cwd, (u["input_tokens"], u["cache_creation_input_tokens"], u["cache_read_input_tokens"], u["output_tokens"]))
                 continue
             p = o.get("payload") or {}
-            if t == "turn_context": model = p["model"]
-            elif t == "token_usage_record": put(p["response_id"], ms(o["timestamp"]), p["model"], cwd, cx(p["usage"])); rec = True
+            if t == "turn_context": model = p.get("model", model)
+            elif t == "token_usage_record": put(p["response_id"], ms(o["timestamp"]), p.get("model", model), cwd, cx(p["usage"])); rec = True
             elif t == "event_msg" and p["type"] == "token_count" and p["info"]:
                 tot = p["info"]["total_token_usage"]
                 if tot == prev: continue

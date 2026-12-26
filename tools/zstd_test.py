@@ -33,7 +33,10 @@ for i in range(count):
             for _ in range(R.choice([1, 1, 3, 20])): b[R.randrange(len(b))] = R.randrange(256)
         r = subprocess.run(["zstd", "-dqc"], input=bytes(b), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         code, out = show(".jsonl.zst", bytes(b))
-        if r.returncode == 0: C["damaged, both accept" if (code, out) == show(".jsonl", r.stdout) else "ACCEPTED BUT DIFFERENT"] += 1
+        if r.returncode == 0:
+            # Without a checksum `zstd` can accept damage that this decoder detects: stricter is fine.
+            key = "damaged, both accept" if (code, out) == show(".jsonl", r.stdout) else "damaged, only ses detects it" if code == 2 else "ACCEPTED BUT DIFFERENT"
+            C[key] += 1
         else: C["damaged, both reject" if code == 2 else "ONLY ZSTD REJECTS"] += 1
         if r.returncode and code != 2: print("only zstd rejects: size", len(b), "of", len(z), way)
 print("seed", seed, dict(C)); sys.exit(any(k.isupper() for k in C))

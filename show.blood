@@ -112,7 +112,23 @@ priv fn show_line(mut s: Sink, agent: Agent, line: [u8], o: ShowOptions, mut res
     }
 }
 
-pub fn iso(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+/// `2026-12-25T10:11:12.340Z`: always three digits, so times also sort as text.
+pub fn iso(ms: i64) -> str {
+    let d = std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 })
+    let out = std.time.format_date(d.date)
+    out.push("T")
+    two(mut out, d.time.hour.to_u64())
+    out.push(":")
+    two(mut out, d.time.minute.to_u64())
+    out.push(":")
+    two(mut out, d.time.second.to_u64())
+    out.push(".")
+    let part: u64 = d.time.nano.to_u64() / 1_000_000
+    if part < 100 { out.push("0") }
+    two(mut out, part)
+    out.push("Z")
+    out
+}
 
 priv fn two(mut out: str, n: u64) {
     if n < 10 { out.push("0") }

@@ -290,7 +290,7 @@ pub fn last_name(path: str) -> str {
     while end > 1 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end -= 1 }
     let from = end
     while from > 0 && path.byte(from - 1) != '/' && path.byte(from - 1) != '\\' { from -= 1 }
-    path[from..end].clone()
+    if from == end { path.clone() } else { path[from..end].clone() }
 }
 
 priv fn run_show(c: Cli, files: Vec<LogFile>, id: str, mut errors: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {

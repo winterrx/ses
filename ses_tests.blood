@@ -1,0 +1,135 @@
+/// Tests of the parts. The whole program is tested against `tools/oracle.py`.
+namespace ses
+
+priv fn at(query: str, text: str, fold: bool) -> Option<(u64, u64)> {
+    let scratch = std.bytes.Bytes.new()
+    Needle.new(query, fold).find_in(text, mut scratch)
+}
+
+priv fn candidate(query: str, raw: str) -> bool {
+    let p = Probe {}
+    Needle.new(query, true).next_candidate(raw, 0, mut p) < raw.len()
+}
+
+test "find_fold agrees with a plain loop at every offset and length" {
+    let hay: Vec<u8> = []
+    let x: u64 = 7
+    for _ in 0u64..200 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        hay.push("abAB[{@`"[0..8].byte((x / 65536) % 8))
+    }
+    for len in 0u64..5 {
+        for from in 0u64..60 {
+            let needle: Vec<u8> = []
+            for c in hay.view_of()[from + 90..from + 90 + len] { needle.push(lower(c)) }
+            let want = hay.len()
+            for i in from..hay.len() - len + 1 {
+                let same = true
+                for k in 0..len { same = same && lower(hay[i + k]) == needle[k] }
+                if same {
+                    want = i
+                    break
+                }
+            }
+            assert find_fold(hay, from, hay.len(), needle, true) == want
+        }
+    }
+}
+
+test "folding keeps ASCII and other letters apart, and maps offsets back" {
+    assert at("NEEDLE", "a needle", true) == .Some((2, 8))
+    assert at("NEEDLE", "a needle", false) == .None
+    assert at("éCLAIR", "x ÉclaiR", true) == .Some((2, 9))
+    // The Kelvin sign folds to `k` in Unicode; here it stays itself.
+    assert at("k", "\u{212a}", true) == .None
+    // Lower case of U+2C62 is shorter: the offsets are those of the text, not of its folded form.
+    assert at("é", "\u{2c62}É", true) == .Some((3, 5))
+    assert at("", "abc", true) == .None
+}
+
+test "raw lines with an escaped form of the text are candidates" {
+    assert candidate("needle", r"n\u0065edle")
+    assert candidate("needle", r"n\\u0065edle")
+    assert candidate("needle", r"\u004eeedle")
+    assert !candidate("needle", r"\u001b[31m other text")
+    assert candidate("a/needle", r"a\/needle")
+    assert candidate("🚀 go", r"\ud83d\ude80 g\u006f")
+    assert candidate("\"", "any line")
+}
+
+test "unescape reads every escape and survives broken ones" {
+    let b = std.bytes.Bytes.new()
+    unescape(r#"a\n\t\"\\\/\u00e9\ud83d\ude80"#, mut b)
+    assert b.to_str()? == "a\n\t\"\\/é🚀"
+    b.clear()
+    unescape(r"\ud83d-\ude80-\ud83d\u0041-\uZZ-\", mut b)
+    assert b.to_str()? == "\u{fffd}-\u{fffd}-\u{fffd}A-\u{fffd}ZZ-"
+}
+
+test "terminal output has no control codes" {
+    let b = std.bytes.Bytes.new()
+    push_clean(mut b, "\u{1b}[31mred\u{1b}[0m\n\n  x\u{0}\u{9b}y\u{7f}", true)
+    assert b.to_str()? == "red xy"
+}
+
+test "arguments" {
+    let c = parse_args(["search", "--agent=codex", "a b", "--limit", "0", "-s"])?
+    assert c.agent == .Some(Agent.Codex) && c.limit == 0 && !c.fold && c.operand == .Some("a b")
+    assert parse_args(["search", "--", "--json"])?.operand == .Some("--json")
+    for wrong in ["--limit x", "--nope", "--limit", "a b", "--threads 0", "--role=x", "--by year", "--agent me"] {
+        assert (try parse_args("search $wrong".split(" "))).is_err()
+    }
+}
+
+test "since" {
+    provide { std.sys.Clock.Fixed } {
+        assert since_ms("2h", 10_000_000)? == 2_800_000
+        assert since_ms("1970-01-01T00:00:01Z", 0)? == 1000
+        assert since_ms("", 5)? == std.i64.MIN
+        for wrong in ["d", "xh", "2026-13-01", "yesterday", "99999999999999d", "99999-01-01"] {
+            assert (try since_ms(wrong, 0)).is_err()
+        }
+    }
+}
+
+test "names and numbers" {
+    assert last_name(r"C:\code\alpha\") == "alpha"
+    assert last_name("/srv/beta") == "beta"
+    assert last_name("/") == "/"
+    assert grouped(0) == "0" && grouped(1234567) == "1,234,567"
+    assert parse_ms("2026-12-25T00:00:00.250Z") % 1000 == 250
+    assert parse_ms("soon") == 0
+    assert iso(parse_ms("2026-12-05T01:02:03.63Z")) == "2026-12-05T01:02:03.630Z"
+    assert iso(7) == "1970-01-01T00:00:00.007Z"
+}
+
+test "lines longer than a read, a part limit inside a line, and no last line end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ses")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.jsonl")?
+        let data = std.bytes.Bytes.new()
+        for i in 0u64..50 {
+            for _ in 0..i * 997 { data.push_byte('x') }
+            data.push_u64(i)
+            if i < 49 { data.push_byte('\n') }
+        }
+        std.sys.Fs.write(path, data.view_of().to_vec())?
+        let f = LogFile { agent: .Claude, path, stem: "a", top: "", zst: false, size: data.len() }
+        let r = Reader.new()
+        // Any split gives every byte once and in order.
+        for step in [1u64 << 40, 300_000, 77_777, 9_973] {
+            let got = std.bytes.Bytes.new()
+            let from: u64 = 0
+            while from < data.len() {
+                let to = if from + step >= data.len() { std.u64.MAX } else { from + step }
+                r.each_block(f, from, to) { b =>
+                    got.push_bytes(b)
+                    true
+                }?
+                from += step
+            }
+            assert got.view_of().eq(data)
+        }
+    }
+}
