@@ -1,6 +1,7 @@
 /// `ses show`: one session as text.
 namespace ses
 
+@derive(Copy)
 pub struct ShowOptions {
     /// Cap on the output, 0 for none.
     max_bytes: u64 = 65_536

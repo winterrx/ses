@@ -36,7 +36,7 @@ const HELP: str = """
 
     """
 
-struct Usage2 { why: str }
+struct Misuse { why: str }
 
 struct Cli {
     command: str = ""
@@ -59,13 +59,13 @@ struct Cli {
     codex_dir: str = ""
 }
 
-priv fn bad(why: str) -> Usage2 { Usage2 { why: why.clone() } }
+priv fn bad(why: str) -> Misuse { Misuse { why: why.clone() } }
 
-priv fn count(name: str, v: str) -> u64 fails { Usage2 } {
+priv fn count(name: str, v: str) -> u64 fails { Misuse } {
     try { std.num.parse_u64(v)? } catch { _ => fail bad("$name needs a whole number, not '$v'") }
 }
 
-pub fn parse_args(args: Vec<str>) -> Cli fails { Usage2 } {
+pub fn parse_args(args: Vec<str>) -> Cli fails { Misuse } {
     let c = Cli {}
     if args.is_empty() { return c }
     c.command = args[0].clone()
@@ -149,7 +149,7 @@ pub fn parse_args(args: Vec<str>) -> Cli fails { Usage2 } {
 }
 
 /// `7d`, `12h`, `30m`, a local date, or an RFC 3339 time, in milliseconds.
-pub fn since_ms(text: str, now_ms: i64) -> i64 needs { std.sys.Clock } fails { Usage2 } {
+pub fn since_ms(text: str, now_ms: i64) -> i64 needs { std.sys.Clock } fails { Misuse } {
     if text.is_empty() { return std.i64.MIN }
     let wrong = "--since is 7d, 12h, 30m, 2026-12-01 or 2026-12-01T10:00:00Z"
     let n = text.len()
@@ -183,7 +183,7 @@ priv fn root_of(given: str, variable: str, home_dir: str, leaf: str) -> str need
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     provide { std.tasks.PoolTasks } {
         try { run(std.os.args())? } catch {
-            Usage2 { why } => {
+            Misuse { why } => {
                 std.sys.Stdio.eprintln("ses: $why. See ses --help.")
                 2
             }
@@ -197,7 +197,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
 }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Usage2, std.sys.IoError } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Misuse, std.sys.IoError } {
     if args.is_empty() || args.contains("--help") || is_one_of(args[0], "-h help") {
         std.sys.Stdio.write_out(HELP)?
         return if args.is_empty() { 2 } else { 0 }

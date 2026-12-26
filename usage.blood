@@ -326,6 +326,7 @@ priv fn merge(move entries: Vec<Entry>, mut repeats: u64) -> Vec<Entry> needs { 
 }
 
 /// The zone offset changes at most on the hour, so one lookup serves entries of the same hour.
+@derive(Copy)
 priv struct Zone { hour: i64 = std.i64.MIN, offset: i64 = 0 }
 
 priv fn Zone.day(mut z: Zone, ms: i64, utc: bool) -> str needs { std.sys.Clock } {
