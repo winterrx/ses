@@ -1,14 +1,14 @@
 # ses: results (2026-12-25)
 
-The tables further below are for commit 1f9834c, and the next section for aa1a2ba.
+The tables further below are for commit 7e4b2ee, and the next section for bf6f97a.
 
-## Optimization round (aa1a2ba to e61cc56)
+## Optimization round (bf6f97a to 46997ec)
 All rows with ranges, CPU time and machines: [bench/opt.json](bench/opt.json), made by `bench/opt.py`.
 
-**A correction first.** All versions up to aa1a2ba left out logs behind folder links, without a message. On the desktop, one Claude folder and 114 Codex day folders are junctions to another drive: 2,152 of about 4,100 files, with all 1,863 `.zst` files. So the "all logs" times for the desktop further below covered fewer files than they say. Now links are followed.
+**A correction first.** All versions up to bf6f97a left out logs behind folder links, without a message. On the desktop, one Claude folder and 114 Codex day folders are junctions to another drive: 2,152 of about 4,100 files, with all 1,863 `.zst` files. So the "all logs" times for the desktop further below covered fewer files than they say. Now links are followed.
 
 Real desktop logs, 9 warm runs in random order, median (range) in ms:
-| Task | Threads | aa1a2ba | Only links fixed | Now |
+| Task | Threads | bf6f97a | Only links fixed | Now |
 |---|---:|---:|---:|---:|
 | Common word, newest 20 | 4 | 606 (480-915) | 666 (501-1,038) | **232** (194-673) |
 | No match, `--since 1d` | 4 | 505 (401-676) | 576 (489-746) | **351** (313-424) |
@@ -26,18 +26,18 @@ What did not help, and is not in: smaller reads (128 to 512 KiB), one pass over 
 Check of the limit on all real logs: `--since 2d` with and without `--exhaustive` gave the same 2,073 and 49 records, the same newest 20 and the same usage of complete days (1.2 s against 39.5 s).
 Tests: 40 weird seeds and the large-file corpus with 0 differences, 24 regression tests, 14 Blood tests, 180 Zstandard files (157 equal, 23 refused for their window) and 628 damaged ones, redaction table 0 of 1,144 wrong.
 
-## After the review of 1f9834c: aa1a2ba
+## After the review of 7e4b2ee: bf6f97a
 
 CPU time of the newest-20 search, 1 thread, 60 mixed runs, EPYC 9355P sandbox (`tools/redact_cost.py`), median (lowest):
 
-| Text | 1f9834c | Now | Now, `--no-redact` |
+| Text | 7e4b2ee | Now | Now, `--no-redact` |
 |---|---:|---:|---:|
 | Common word | 93.1 (79.7) ms | 97.3 (79.6) ms | 96.1 (77.6) ms |
 | Rare text | 191.4 (167.7) ms | 193.0 (175.6) ms | 192.1 (175.2) ms |
 
 With 4 threads the machine was too noisy to compare: medians 85 to 89 ms and 106 to 112 ms, ranges about 36 to 204 ms.
 
-- Redaction examples (`tools/redact_cases.py`, generated): 82 to hide and 61 to keep, in `search` and `show`, as text and `--json`, 1,144 outputs: 0 wrong. 1f9834c had 376 of 1,136 wrong, before one example was added.
+- Redaction examples (`tools/redact_cases.py`, generated): 82 to hide and 61 to keep, in `search` and `show`, as text and `--json`, 1,144 outputs: 0 wrong. 7e4b2ee had 376 of 1,136 wrong, before one example was added.
 - 200 KB of `_sk-`: 3,369 ms before, 13 ms now. 169 patterns of 1 MB: 33 ms at most on Linux, 29 ms on Windows (limit 50).
 - `tools/regress.py`: 22 tests pass on Linux, and on Windows (two are skipped there). `diff.py`: 0 differences in 48 Linux seeds (24 with the final code), 1 Windows seed and 6 real log folders.
 - The macOS branch of the memory test was tested on a sample of `time -l` output, not on a Mac.
@@ -62,8 +62,8 @@ Runs: 7 for the rare text, 5 for the others. The work is not equal: `rg` counts 
 
 Cold cache (dropped before each run), 5 runs: `rg -z` 947 ms (811-972), `ses search` 488 ms (475-552), `ses usage` 766 ms (659-796).
 
-## Against 6ef8098, same machine, runs mixed in random order
-| Task | 6ef8098 | Now | CPU time |
+## Against 9c4a8eb, same machine, runs mixed in random order
+| Task | 9c4a8eb | Now | CPU time |
 |---|---:|---:|---:|
 | Newest 20, rare text (n=44) | 42.5 ms | 53.7 ms | 108 to 172 ms |
 | Newest 20, common word (n=44) | 26.1 ms | 40.1 ms | 66 to 109 ms |
@@ -75,7 +75,7 @@ Cold cache (dropped before each run), 5 runs: `rg -z` 947 ms (811-972), `ses sea
 
 Redaction, newest 20 against `--no-redact` (n=44): common word 108.8 against 105.0 ms of CPU (+3.6%) and 40.1 against 37.3 ms of time (+7.5%); rare text -2% in both, which is noise. The limit was 10%. All matches of a common word: +8% of CPU.
 
-## Second machine (independent reviewer, commit 6ef8098)
+## Second machine (independent reviewer, commit 9c4a8eb)
 All matches: rare text 254 ms (`rg` 699 ms), common word 647 ms (`rg` 767 ms). On a MacBook with 9.8 GB of real logs, the newest 20 took about 50 ms. I have these numbers from the summary of the review, without machine type, spread or commands.
 
 ## Memory of the whole process tree
@@ -90,11 +90,11 @@ All matches: rare text 254 ms (`rg` 699 ms), common word 647 ms (`rg` 767 ms). O
 | Python baseline | 144 MB | 14 |
 | ccusage | 190 MB | 2 |
 
-Hostile input (`regress.py t2_memory`): 5 million matches in a 55 KB `.zst`, 355 MiB in 6ef8098, now **12 MiB** (target 64). Eight files with lines of about 60 MiB and 8 threads: 304 MiB at most (target 512).
+Hostile input (`regress.py t2_memory`): 5 million matches in a 55 KB `.zst`, 355 MiB in 9c4a8eb, now **12 MiB** (target 64). Eight files with lines of about 60 MiB and 8 threads: 304 MiB at most (target 512).
 
 ## Real desktop logs (read only, 2 threads, warm)
 18.7 GB: 2,046 Claude files and 2,059 Codex files (1,863 of them `.zst`).
-| Command | 6ef8098 | Now |
+| Command | 9c4a8eb | Now |
 |---|---:|---:|
 | `search <common word>`, newest 20 of all logs | 314 ms | 1,061 ms |
 | `search <no match> --since 1d` | 791 ms | 1,081 ms |
@@ -104,7 +104,7 @@ One warm run each; the difference is the 7-day margin. A full search without a m
 
 ## Correctness
 - Differential test against `tools/oracle.py` (search, project filter, `show` text, usage), synthetic logs with odd escapes, escaped keys, forks, copies, records out of order, decoy keys, broken lines, CRLF and cut files: **0 differences** in 90 seeds on Linux (30 with the final code) and 1 seed on Windows with the final code.
-- `tools/regress.py`: 18 tests, all pass on Linux; 16 run on Windows (time zones and memory need Linux). 16 of the 18 fail on 6ef8098 (Linux); the other two guard behavior that was right.
+- `tools/regress.py`: 18 tests, all pass on Linux; 16 run on Windows (time zones and memory need Linux). 16 of the 18 fail on 9c4a8eb (Linux); the other two guard behavior that was right.
 - Blood tests: 13 of 13 on both systems. They include local days in five zones with both clock changes.
 - Real desktop logs against the oracle, 11 folders with the final code, 7 search texts and usage: **0 differences**. Only counts were printed.
 - Zstandard, 4 seeds with 45 files: 160 equal to the plain log, 20 with a window over 8 MiB refused with a message. 640 damaged files: no crash, 631 rejected by both, 7 accepted by both with equal output, 2 without a checksum where only `ses` detects the damage.

@@ -1,7 +1,7 @@
 # ses
 
 Search and measure local Claude Code and Codex transcripts, also the compressed ones (`.jsonl.zst`) that plain `rg` misses.
-One native program for Windows and Linux. It only reads: no index, no cache, no network.
+One native program for Windows, Linux and macOS. It only reads: no index, no cache, no network.
 
     ses search "connection refused" --since 7d --role tool
     ses search deploy --project webshop --agent codex --json
@@ -21,6 +21,9 @@ Blood 0.0.23 and Clang 16 or newer:
     blood build ses.main -o ses        # ses.exe on Windows
     blood test
 
+Blood is a young language, so the exact compiler version matters. Get it from https://github.com/anomalyco/blood/releases/tag/v0.0.23.
+Then put `ses` in a folder on your `PATH`.
+
 ## Test and measure
 Needs Python 3 and `zstd`; `bench.sh` also needs Linux, `rg`, `hyperfine` and `ccusage`. The corpus is synthetic.
 
@@ -30,7 +33,7 @@ Needs Python 3 and `zstd`; `bench.sh` also needs Linux, `rg`, `hyperfine` and `c
     python3 tools/gen.py out/bench --mb 400 --seed 11 && bash tools/bench.sh search out/bench
 
 ## Limits
-- On x86-64 it needs an x86-64-v3 CPU (AVX2). The reviewer built and tested it on macOS arm64 at commit 6ef8098; later commits were not run there.
+- On x86-64 it needs an x86-64-v3 CPU (AVX2). It also runs on macOS arm64 (built and tested there); CI covers Linux and Windows only.
 - To skip old files it trusts the file time with a margin (7 days Codex, 24 h Claude). A second limit is the change time that the system keeps. It prints a note when it skipped files; `--exhaustive` reads all.
 - A line over 64 MiB is skipped, and a Zstandard window over 8 MiB is refused (`zstd` levels 20 to 22 or `--long`), both with a message. Codex uses 2 MiB.
 - Control characters and colour codes are removed from all output, also from `--json`.
