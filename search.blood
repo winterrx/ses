@@ -11,6 +11,8 @@ pub struct Hit {
     /// Empty until the hit is sure to be kept: then it is made from `near`.
     snippet: str = ""
     near: Near
+    /// The whole string is a secret by its name.
+    secret: bool = false
 }
 
 /// The text around a match, before it is cleaned.
@@ -55,6 +57,11 @@ priv fn near_of(text: [u8], hit: (u64, u64)) -> Near {
 /// Text for one line of output. Cleaning comes first: control characters could split a secret.
 priv fn Hit.finish(mut h: Hit, redact: bool) {
     if h.near.text.is_empty() { return }
+    if h.secret && redact {
+        h.near.text = []
+        h.snippet = HIDDEN
+        return
+    }
     let near = std.mem.replace(mut h.near, Near { text: [], from: 0, to: 0, more_before: false, more_after: false })
     let raw: [u8] = near.text
     let all = std.bytes.Bytes.with_capacity(raw.len())
@@ -100,7 +107,7 @@ priv fn Best.add(mut b: Best, move h: Hit) {
     if h.ms < b.low { return }
     if b.limit == 0 || b.limit > LATE_LIMIT { h.finish(b.redact) }
     b.hits.push(move h)
-    if b.limit > 0 && b.hits.len() >= b.limit * 2 { b.low = keep_newest(mut b.hits, b.limit) }
+    if b.limit > 0 && b.hits.len() / 2 >= b.limit { b.low = keep_newest(mut b.hits, b.limit) }
 }
 
 pub fn search(files: Vec<LogFile>, o: SearchOptions) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
@@ -187,6 +194,7 @@ priv fn scan_block(mut s: Sink, agent: Agent, part: Part, d: [u8], since_ms: i64
         from = end + 1
         if std.bytes.trim_ascii(d[start..end]).is_empty() { continue }
         s.hit = .None
+        s.secret = false
         let ms = try { s.line(agent, d[start..end])? } catch {
             std.json.Bad { .. } => {
                 best.bad += 1
@@ -199,7 +207,7 @@ priv fn scan_block(mut s: Sink, agent: Agent, part: Part, d: [u8], since_ms: i64
                 best.matches += 1
                 continue
             }
-            best.add(Hit { ms: t, file: part.file, part: part.from, line, role: s.hit_role, near: near_of(s.text, h) })
+            best.add(Hit { ms: t, file: part.file, part: part.from, line, role: s.hit_role, near: near_of(s.text, h), secret: s.secret })
         }
     }
 }

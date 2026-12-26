@@ -107,7 +107,7 @@ priv fn claude_line(line: [u8], file: u64, part_from: u64, mut st: FileState, mu
         } else if f.is(line, "timestamp") {
             time = line[f.from..f.to]
         } else if f.is(line, "uuid") {
-            uuid = line[f.from..f.to]
+            if f.text { uuid = line[f.from..f.to] }
         }
     }
     let .Some(at) = message else { return }

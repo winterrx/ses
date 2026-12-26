@@ -1,4 +1,21 @@
-# ses: results (2026-12-25, after the review of 6ef8098)
+# ses: results (2026-12-25)
+
+The tables below are for commit 1f9834c. This section is for the changes after its review.
+
+## After the review of 1f9834c
+CPU time of the newest-20 search, 1 thread, 60 mixed runs, EPYC 9355P sandbox (`tools/redact_cost.py`), median (lowest):
+
+| Text | 1f9834c | Now | Now, `--no-redact` |
+|---|---:|---:|---:|
+| Common word | 93.1 (79.7) ms | 97.3 (79.6) ms | 96.1 (77.6) ms |
+| Rare text | 191.4 (167.7) ms | 193.0 (175.6) ms | 192.1 (175.2) ms |
+
+With 4 threads the machine was too noisy to compare: medians 85 to 89 ms and 106 to 112 ms, ranges about 36 to 204 ms.
+
+- Redaction examples (`tools/redact_cases.py`, generated): 82 to hide and 61 to keep, in `search` and `show`, as text and `--json`, 1,144 outputs: 0 wrong. 1f9834c had 376 of 1,136 wrong, before one example was added.
+- 200 KB of `_sk-`: 3,369 ms before, 13 ms now. 169 patterns of 1 MB: 33 ms at most on Linux, 29 ms on Windows (limit 50).
+- `tools/regress.py`: 22 tests pass on Linux, and on Windows (two are skipped there). `diff.py`: 0 differences in 48 Linux seeds (24 with the final code), 1 Windows seed and 6 real log folders.
+- The macOS branch of the memory test was tested on a sample of `time -l` output, not on a Mac.
 
 Blood 0.0.23. Sandbox: 4 vCPU AMD EPYC 9135, 8 GB, Ubuntu; rg 14.1.0, zstd 1.5.5, ccusage 20.1.4.
 Corpus: synthetic, 1,373 files, 1.2 GB of JSON (687 MB plain Claude; 527 MB Codex in 146 MB of `.zst`): `gen.py out/bench --mb 400` with seeds 11, 12, 13.

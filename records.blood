@@ -59,13 +59,15 @@ pub struct Sink {
     /// The hit: where in `text` it is.
     hit: Option<(u64, u64)> = .None
     hit_role: Role = .User
+    /// The string in hand is the value of a member with a secret name.
+    secret: bool = false
     out: std.bytes.Bytes = std.bytes.Bytes.new()
     pieces: Vec<Piece> = []
 }
 
 /// A part of `Sink.out`, for `ses show`.
 @derive(Copy)
-pub struct Piece { role: Role, from: u64, to: u64 }
+pub struct Piece { role: Role, from: u64, to: u64, secret: bool }
 
 /// Handles one raw string. Answers true when the search of this line is finished.
 priv fn Sink.piece(mut s: Sink, raw: [u8], role: Role) -> bool {
@@ -93,7 +95,7 @@ priv fn Sink.piece(mut s: Sink, raw: [u8], role: Role) -> bool {
     if s.nested(role) || s.text.is_empty() { return false }
     let from = s.out.len()
     s.out.push_bytes(s.text)
-    s.pieces.push(Piece { role, from, to: s.out.len() })
+    s.pieces.push(Piece { role, from, to: s.out.len(), secret: s.secret })
     false
 }
 
@@ -133,7 +135,10 @@ priv fn Sink.strings(mut s: Sink, c: std.json.Cursor, role: Role) -> bool fails 
         }
         .Object => {
             while v.next_field()? is .Some(f) {
-                if s.strings(f.value, role)? { return true }
+                s.secret = f.value.kind()? is .Str && is_named_secret(f.key_raw, f.value.as_str_raw()?)
+                let done = s.strings(f.value, role)?
+                if done { return true }
+                s.secret = false
             }
             false
         }

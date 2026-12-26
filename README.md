@@ -12,8 +12,8 @@ One native program for Windows and Linux. It only reads: no index, no cache, no 
 Exit status: 0 found, 1 nothing found, 2 wrong use or a file that could not be read (the other files are still used).
 
 ## Secrets
-Transcripts can contain secrets. `search` and `show` replace common shapes with `[redacted]`: provider API keys, GitHub, GitLab, Slack and AWS tokens, JWTs, private key blocks, `Bearer` and `Basic` values, passwords in URLs, and values after names such as `password`, `client_secret` or `api_key`.
-**This is best effort.** A secret without a known shape or name is printed. Do not publish the output without reading it. `--no-redact` turns this off. A search for a secret value still finds its record.
+Transcripts can contain secrets. `search` and `show` replace common shapes with `[redacted]`: provider API keys, GitHub, GitLab, Slack and AWS tokens, JWTs, private key blocks, `Bearer` and `Basic` values, passwords in URLs, and values after names such as `password`, `client_secret` or `api_key`, also as members of a tool input. File paths are kept.
+**This is best effort.** A secret without a known shape or name is printed, and so is a placeholder such as `sk-xxxx`. Do not publish the output without reading it. `--no-redact` turns this off. A search for a secret value still finds its record.
 
 ## Build
 Blood 0.0.23 and Clang 16 or newer:

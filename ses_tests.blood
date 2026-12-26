@@ -211,7 +211,7 @@ priv fn hidden(text: str) -> str {
 }
 
 test "secrets are hidden and the text around them stays" {
-    assert hidden("a sk-ant-api03-Ab3xxxxxxxxxxxxxxxx b") == "a sk-[redacted] b"
+    assert hidden("a sk-ant-api03-AbCdEfGhIjKlMnOp b") == "a sk-ant-[redacted] b"
     assert hidden("postgres://bob:p4ss@db/x") == "postgres://bob:[redacted]@db/x"
     assert hidden("Bearer abc123def, ok") == "Bearer [redacted], ok"
     assert hidden("DB_PASSWORD='two words' x") == "DB_PASSWORD='[redacted]' x"

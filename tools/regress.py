@@ -55,8 +55,10 @@ def t2_newest_from_unordered_records():
 
 def peak(cmd):
     # Through `time`: a direct child of this process would inherit the peak of Python itself.
-    r = subprocess.run(["/usr/bin/time", "-f", "%M", *cmd], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE); assert r.returncode in (0, 1, 2), r.stderr[-300:]
-    return int(r.stderr.split()[-1]) / 1024
+    mac = sys.platform == "darwin"  # no -f there; -l prints bytes
+    r = subprocess.run(["/usr/bin/time", *(["-l"] if mac else ["-f", "%M"]), *cmd], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE); assert r.returncode in (0, 1, 2), r.stderr[-300:]
+    return peak_of(r.stderr.decode("utf-8", "replace"), mac)
+def peak_of(err, mac): return int(re.search(r"(\d+)\s+maximum resident set size", err).group(1)) / 2**20 if mac else int(err.split()[-1]) / 1024
 @test
 def t2_memory():
     if not POSIX: return "skipped: needs /usr/bin/time"
@@ -95,7 +97,7 @@ def t4b_unrelated_files_with_equal_counts():
     same((L.usage()["total"]["answers"], L.usage()["total"]["input"]), (7, 95))
 @test
 def t4c_answers_without_any_id():
-    L = Logs(); L.add("c/p/a.jsonl", [answer(None), answer("", T % 1), answer(None, T % 2, uuid="u"), answer(None, T % 3, uuid="u")]); L.add("c/p/b.jsonl", [answer(None)]); same(L.usage()["total"]["answers"], 4)
+    L = Logs(); L.add("c/p/a.jsonl", [answer(None), answer("", T % 1), answer(None, T % 2, uuid="u"), answer(None, T % 3, uuid="u"), answer(None, T % 4, uuid=None), answer(None, T % 5, uuid=None), answer(None, T % 6, uuid=7), answer(None, T % 7, uuid=7)]); L.add("c/p/b.jsonl", [answer(None)]); same(L.usage()["total"]["answers"], 8)
 @test
 def t4d_adjacent_repeats():
     L = Logs(); L.add("c/p/a.jsonl", [answer("m", "2026-12-02T12:00:00.000Z", 1), answer("m", "2026-12-01T12:00:00.000Z", 9), answer("m", "2026-12-03T12:00:00.000Z", 3)])
@@ -174,9 +176,70 @@ def t9_ordinary_text_stays():
     L.add("c/p/a.jsonl", [user(k) for k in keep]); out = L.run("show", "a")
     for k in keep: assert k in out, ("changed", k)
 
+@test
+def t10_numbers():
+    same(peak_of("        0.01 real\n             2097152  maximum resident set size\n   7  page reclaims\n", True), 2.0)
+    M = 2**64 - 1; L = Logs(); L.add("c/p/a.jsonl", [user("needle %d" % i, T % i) for i in range(50)] + [answer("m")]); D = ["--claude-dir", L.c, "--codex-dir", L.x]
+    def rc(*a):
+        r = subprocess.run([SES, a[0], *D, *a[1:]], capture_output=True); e = r.stderr.decode(); assert "trap" not in e and (r.returncode != 2 or e.startswith("ses: ")), (a, r.returncode, e[:200]); return r.returncode, len(r.stdout.splitlines())
+    for n in (0, 1, 7, 10**19, M // 2 + 1, M): same((n, rc("search", "needle", "--limit", str(n))), (n, (0, 50 if n in (0,) else min(50, n))))
+    for n in (0, 1, 7, 10**19, M // 2 + 1, M):
+        for o in ("--max-bytes", "--max-tool"):
+            for x in ([], ["--tail"], ["--json"], ["--tail", "--json"]): assert rc("show", "a", o, str(n), *x)[0] in (0, 1), (o, n, x)
+    for c in (["search", "needle"], ["show", "a"], ["usage"]):
+        for o in ("--limit", "--max-bytes", "--max-tool", "--threads"):
+            for n in (M + 1, 10**30, -1, "", "1.5", "1e3"): same((c, o, n, rc(*c, o, str(n))[0]), (c, o, n, 2))
+        for n in (0, 257, M, M + 1): same((n, rc(*c, "--threads", str(n))[0]), (n, 2))
+        for n in ("0d", "1m", "1000000d", "1000000h", "1970-01-01", "1700-01-01", "2200-01-01", "1700-01-01T00:00:00Z", "2262-01-01T00:00:00Z"): assert rc(*c, "--since", n)[0] in (0, 1), (c, n)
+        for n in ("1000001d", "%dd" % M, "%dh" % (M + 1), "%dm" % 10**30, "-1d", "0", str(M), "0000-00-00", "9999-12-31", "0001-01-01", "9999-12-31T23:59:59Z", "0001-01-01T00:00:00Z", "2262-12-31T00:00:00Z", "1677-01-01T00:00:00Z", "é", "éd"): same((c, n, rc(*c, "--since", n)[0]), (c, n, 2))
+    L.add("c/p/b.jsonl", [user("far", t) for t in ("9999-12-31T23:59:59Z", "0001-01-01T00:00:00Z", "2262-04-11T23:47:16Z")] + [answer("z", "9999-12-31T23:59:59Z")]); same(rc("search", "far")[0], 0); same(rc("usage")[0], 0); same(rc("show", "b")[0], 0)
+
+import importlib; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); K = importlib.import_module("redact_cases")
+@test
+def t11_redaction_table():
+    L = Logs(); rows = [(t, s) for t, s in K.HIDE] + [(t, None) for t in K.KEEP]
+    for i, (t, _) in enumerate(rows): L.add("c/p/r%03d.jsonl" % i, [user("mark%03d " % i + t, T % 1), {"type": "user", "timestamp": T % 2, "message": {"content": [{"type": "tool_result", "content": "mark%03d " % i + t}]}}])
+    wrong = []; done = 0
+    for a in (["search", "mark", "--limit", "0"], ["search", "mark", "--limit", "0", "--json"], ["show"], ["show", "--json"]):
+        for i, (t, s) in enumerate(rows):
+            if a[0] == "search":
+                if i == 0: out = L.run(*a).split("\n"); all_ = ([json.loads(l)["snippet"] for l in out[:-1]] if "--json" in a else out)
+                got = [l for l in all_ if "mark%03d" % i in l]
+            else:
+                out = L.run("show", "r%03d" % i, *a[1:]); got = [json.loads(l)["text"] for l in out.split("\n")[:-1]] if "--json" in a else out.split("\n\n")[1:3]
+            done += len(got); assert len(got) == 2, (a, i, len(got))
+            for g in got:
+                if s is None: ok = "mark%03d " % i + t in g
+                else: ok = "[redacted]" in g and not any(s[k:k + 8] in g for k in range(max(1, len(s) - 7)))
+                if not ok: wrong.append((" ".join(a), "KEEP" if s is None else "HIDE", re.sub(r"[A-Za-z0-9]{30,}", "~", t)[:60]))
+    print("   %d to hide, %d to keep, %d outputs checked, %d wrong" % (len(K.HIDE), len(K.KEEP), done, len(wrong))); assert not wrong, sorted({w[1:] for w in wrong})
+
+@test
+def t11_structured_input():
+    inp = {"password": "fakeHunter-22", "deep": {"api_key": "k1" * 9}, "pwd": "/home/dev/p1", "note": "plain text", "token_kind": "abc12345"}; use = lambda i, t: {"type": "assistant", "timestamp": t, "message": {"content": [{"type": "tool_use", "name": "x", "input": i}]}}
+    L = Logs(); L.add("c/p/a.jsonl", [use(inp, T % 0), use({"cmd": json.dumps(inp)}, T % 1)]); L.add("x/a2.jsonl", [{"timestamp": T % 0, "type": "response_item", "payload": {"type": "function_call", "name": "x", "arguments": json.dumps(inp)}}])
+    for a in (["show", "a"], ["show", "a", "--json"], ["show", "a2"], ["show", "a2", "--json"], ["search", "fakeHunter"], ["search", "fakeHunter", "--json"], ["search", "k1k1"], ["search", "k1k1", "--json"]):
+        if a[1] == "a": a = [a[0], "a", "--agent", "claude", *a[2:]]
+        o = L.run(*a); assert "fakeHunter" not in o and "k1k1" not in o and "[redacted]" in o, (a, o[:300])
+        if a[0] == "show": assert "/home/dev/p1" in o and "plain text" in o and "abc12345" in o, o[:300]
+        assert "fakeHunter-22" in L.run(*a, "--no-redact") or "k1k1" in L.run(*a, "--no-redact")
+
+@test
+def t12_redaction_is_linear():
+    L = Logs(); n = len(K.SLOW)
+    for i, p in enumerate(K.SLOW): L.add("c/p/q%03d.jsonl" % i, [user((p * (1_000_000 // len(p) + 1))[:1_000_000])])
+    def took(i, *a):
+        t = time.perf_counter(); L.run("show", "q%03d" % i, "--max-bytes", "0", "--agent", "claude", *a); return time.perf_counter() - t
+    slow = []
+    for i, p in enumerate(K.SLOW):
+        t = took(i) - took(i, "--no-redact")
+        if t > .03: t = min(took(i) for _ in range(5)) - min(took(i, "--no-redact") for _ in range(5))  # noise, or really slow
+        slow.append((round(t * 1e3, 1), p[:24]))
+    slow.sort(reverse=True); print("   %d patterns of 1 MB, slowest (ms):" % n, slow[:4]); assert slow[0][0] < 50, slow[:8]
+
 bad = 0
 for f in TESTS:
     if len(sys.argv) > 2 and not any(n in f.__name__ for n in sys.argv[2:]): continue
     try: r = f(); print("ok  ", f.__name__, r or "")
-    except Exception as e: bad += 1; print("FAIL", f.__name__, "%s: %s" % (type(e).__name__, str(e)[:260].encode("ascii", "backslashreplace").decode()))
+    except Exception as e: bad += 1; print("FAIL", f.__name__, "%s: %s" % (type(e).__name__, str(e)[:1500].encode("ascii", "backslashreplace").decode()))
 print(bad, "failed"); sys.exit(bad > 0)

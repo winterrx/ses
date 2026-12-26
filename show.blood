@@ -57,7 +57,7 @@ pub fn show(f: LogFile, o: ShowOptions) -> Shown needs { std.sys.Fs, std.sys.Clo
                     return false
                 }
                 // Drop old text in large steps, so the cost stays linear.
-                if res.text.len() > o.max_bytes * 2 { drop_front(mut res.text, o) }
+                if res.text.len() / 2 > o.max_bytes { drop_front(mut res.text, o) }
             }
             true
         }, gate)?
@@ -88,6 +88,7 @@ priv fn drop_front(mut text: std.bytes.Bytes, o: ShowOptions) {
 priv fn show_line(mut s: Sink, agent: Agent, line: [u8], o: ShowOptions, mut res: Shown) needs { std.sys.Clock } {
     if std.bytes.trim_ascii(line).is_empty() { return }
     s.out.clear()
+    s.secret = false
     s.pieces.clear()
     let ms = try { s.line(agent, line)? } catch {
         std.json.Bad { .. } => {
@@ -120,7 +121,11 @@ priv fn show_line(mut s: Sink, agent: Agent, line: [u8], o: ShowOptions, mut res
             push_clean(mut safe, d[0..end], false)
             let to = safe.len()
             push_clean(mut safe, d[end..near], false)
-            push_hidden(mut body, safe, 0, to, if o.redact { secrets(safe) } else { [] })
+            if o.redact && piece.secret {
+                body.push_str(HIDDEN)
+            } else {
+                push_hidden(mut body, safe, 0, to, if o.redact { secrets(safe) } else { [] })
+            }
             if end < all { body.push_str(" ...[${all - end} more bytes]") }
             i += 1
         }
