@@ -1,0 +1,380 @@
+/// Command line of `ses`: search and measure local Claude Code and Codex transcripts.
+namespace ses
+
+const HELP: str = """
+    ses: search and measure local Claude Code and Codex transcripts (read only, no index, no network)
+
+      ses search <text> [options]       newest matching records first
+      ses show <session id> [options]   one session as text (an id prefix is enough)
+      ses usage [--by day|model|project] [options]
+                                        tokens, each model answer counted once
+
+    Filters
+      --agent claude|codex       only this agent
+      --project TEXT             working directory or project folder contains TEXT
+      --since WHEN               7d, 12h, 30m, 2026-12-01 (local midnight) or 2026-12-01T10:00:00Z
+      --role user|assistant|tool (search, show)
+
+    search
+      --limit N                  default 20; 0 is all
+      -s, --case-sensitive       default ignores case
+    show
+      --max-bytes N              default 65536; 0 is all
+      --max-tool N               bytes for each tool text, default 600; 0 is all
+      --tail                     the end of the session, not its start
+    usage
+      --utc                      days in UTC, not local time
+
+    All commands
+      --json                     search and show: one object a line; usage: one object
+      --threads N                default: the number of processors, 8 at most
+      --exhaustive               read every file, also if its date says it is too old
+      --claude-dir DIR           default $$CLAUDE_CONFIG_DIR/projects or ~/.claude/projects
+      --codex-dir DIR            default $$CODEX_HOME/sessions or ~/.codex/sessions
+
+    Exit status: 0 found, 1 nothing found, 2 wrong use or a file that could not be read.
+
+    """
+
+struct Usage2 { why: str }
+
+struct Cli {
+    command: str = ""
+    operand: Option<str> = .None
+    agent: Option<Agent> = .None
+    role: Option<Role> = .None
+    project: str = ""
+    since: str = ""
+    limit: u64 = 20
+    fold: bool = true
+    max_bytes: u64 = 65_536
+    max_tool: u64 = 600
+    tail: bool = false
+    by: By = .Day
+    utc: bool = false
+    json: bool = false
+    threads: u64 = 0
+    exhaustive: bool = false
+    claude_dir: str = ""
+    codex_dir: str = ""
+}
+
+priv fn bad(why: str) -> Usage2 { Usage2 { why: why.clone() } }
+
+priv fn count(name: str, v: str) -> u64 fails { Usage2 } {
+    try { std.num.parse_u64(v)? } catch { _ => fail bad("$name needs a whole number, not '$v'") }
+}
+
+pub fn parse_args(args: Vec<str>) -> Cli fails { Usage2 } {
+    let c = Cli {}
+    if args.is_empty() { return c }
+    c.command = args[0].clone()
+    let only_operands = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if only_operands || !arg.starts_with("-") || arg == "-" {
+            if c.operand is .Some(_) { fail bad("more than one text: put it in quotes") }
+            c.operand = .Some(arg)
+            continue
+        }
+        if arg == "--" {
+            only_operands = true
+            continue
+        }
+        let flag = true
+        match arg {
+            "--json" => { c.json = true }
+            "--tail" => { c.tail = true }
+            "--utc" => { c.utc = true }
+            "--exhaustive" => { c.exhaustive = true }
+            "-s" | "--case-sensitive" => { c.fold = false }
+            _ => { flag = false }
+        }
+        if flag { continue }
+        let name = arg.clone()
+        let value: Option<str> = .None
+        if (try arg.find("=")).ok() is .Some(eq) {
+            name = arg[0..eq].clone()
+            value = .Some(arg[eq + 1..].clone())
+        }
+        if !is_one_of(name, "--agent --role --project --since --limit --max-bytes --max-tool --by --threads --claude-dir --codex-dir") {
+            fail bad("unknown option $name (write -- before a text that starts with -)")
+        }
+        if value is .None {
+            if i >= args.len() { fail bad("$name needs a value") }
+            value = .Some(args[i].clone())
+            i += 1
+        }
+        let v = value ?? ""
+        match name {
+            "--agent" => {
+                c.agent = match v {
+                    "claude" => .Some(Agent.Claude),
+                    "codex" => .Some(Agent.Codex),
+                    _ => fail bad("--agent is claude or codex"),
+                }
+            }
+            "--role" => {
+                c.role = match v {
+                    "user" => .Some(Role.User),
+                    "assistant" => .Some(Role.Assistant),
+                    "tool" => .Some(Role.Tool),
+                    _ => fail bad("--role is user, assistant or tool"),
+                }
+            }
+            "--by" => {
+                c.by = match v {
+                    "day" => By.Day,
+                    "model" => By.Model,
+                    "project" => By.Project,
+                    _ => fail bad("--by is day, model or project"),
+                }
+            }
+            "--project" => { c.project = v }
+            "--since" => { c.since = v }
+            "--limit" => { c.limit = count(name, v)? }
+            "--max-bytes" => { c.max_bytes = count(name, v)? }
+            "--max-tool" => { c.max_tool = count(name, v)? }
+            "--threads" => {
+                c.threads = count(name, v)?
+                if c.threads == 0 || c.threads > 256 { fail bad("--threads is 1 to 256") }
+            }
+            "--claude-dir" => { c.claude_dir = v }
+            _ => { c.codex_dir = v }
+        }
+    }
+    c
+}
+
+/// `7d`, `12h`, `30m`, a local date, or an RFC 3339 time, in milliseconds.
+pub fn since_ms(text: str, now_ms: i64) -> i64 needs { std.sys.Clock } fails { Usage2 } {
+    if text.is_empty() { return std.i64.MIN }
+    let wrong = "--since is 7d, 12h, 30m, 2026-12-01 or 2026-12-01T10:00:00Z"
+    let n = text.len()
+    let unit: i64 = match text.byte(n - 1) { 'd' => 86_400_000, 'h' => 3_600_000, 'm' => 60_000, _ => 0 }
+    if unit > 0 {
+        let back = try { std.num.parse_u64(text[0..n - 1])? } catch { _ => fail bad(wrong) }
+        if back > 1_000_000 { fail bad(wrong) }
+        return now_ms - back.to_i64() * unit
+    }
+    try {
+        if n > 10 { return std.time.parse_rfc3339(text)?.ns / 1_000_000 }
+        let days = std.time.days_from_civil(std.time.parse_date(text)?)
+        if days < -100_000 || days > 100_000 { fail bad(wrong) }
+        let utc = days * 86_400_000
+        // The offset at that date, not today's: they differ across daylight saving time.
+        let offset = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: utc * 1_000_000 })? } catch { std.sys.IoError { .. } => 0 }
+        utc - offset / 1_000_000
+    } catch {
+        std.Malformed { .. } => fail bad(wrong),
+        u => fail u,
+    }
+}
+
+priv fn root_of(given: str, variable: str, home_dir: str, leaf: str) -> str needs { std.sys.Env } {
+    if !given.is_empty() { return given.clone() }
+    let base = std.sys.Env.var(variable) ?? ""
+    if !base.is_empty() { return std.path.join(base, leaf) }
+    std.path.join(std.path.join(std.sys.home_dir() ?? ".", home_dir), leaf)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { std.tasks.PoolTasks } {
+        try { run(std.os.args())? } catch {
+            Usage2 { why } => {
+                std.sys.Stdio.eprintln("ses: $why. See ses --help.")
+                2
+            }
+            // The reader of a pipe, such as head, went away: not an error.
+            std.sys.IoError { kind, .. } if kind is .BrokenPipe => 0,
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("ses: input or output failed: $path")
+                2
+            }
+        }
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Usage2, std.sys.IoError } {
+    if args.is_empty() || args.contains("--help") || is_one_of(args[0], "-h help") {
+        std.sys.Stdio.write_out(HELP)?
+        return if args.is_empty() { 2 } else { 0 }
+    }
+    if is_one_of(args[0], "--version version") {
+        std.sys.Stdio.write_out("ses 0.1.0\n")?
+        return 0
+    }
+    let c = parse_args(args)?
+    if !is_one_of(c.command, "search show usage") { fail bad("unknown command '${c.command}'") }
+    let since = since_ms(c.since, std.sys.Clock.wall().ns / 1_000_000)?
+    if c.threads == 0 { c.threads = std.num.clamp(std.tasks.Tasks.width(), 1, 8) }
+    let operand = c.operand.clone() ?? ""
+    if c.command == "usage" {
+        if !operand.is_empty() { fail bad("usage takes no text") }
+    } else if operand.is_empty() {
+        fail bad("${c.command} needs ${if c.command == "show" { "a session id" } else { "a text" }}")
+    }
+    let roots = Roots {
+        claude: root_of(c.claude_dir, "CLAUDE_CONFIG_DIR", ".claude", "projects"),
+        codex: root_of(c.codex_dir, "CODEX_HOME", ".codex", "sessions"),
+        agent: c.agent,
+    }
+    let errors: Vec<str> = []
+    let files = discover(roots, c.threads, mut errors)
+    if files.is_empty() { errors.push("no logs in ${roots.claude} or ${roots.codex}") }
+    let status: u8 = match c.command {
+        "search" => run_search(c, files, operand, since, mut errors)?,
+        "show" => run_show(c, files, operand, mut errors)?,
+        _ => run_usage(c, files, since, mut errors)?,
+    }
+    for e in errors { std.sys.Stdio.eprintln("ses: $e") }
+    if errors.is_empty() { status } else { 2 }
+}
+
+/// Lines that are not JSON are normal at the end of a log in use; many of them are worth a note.
+priv fn note_lines(bad_lines: u64, long_lines: u64) needs { std.sys.Stdio } {
+    if bad_lines > 0 { std.sys.Stdio.eprintln("ses: note: skipped $bad_lines line(s) that are not valid JSON") }
+    if long_lines > 0 { std.sys.Stdio.eprintln("ses: note: skipped $long_lines line(s) over 256 MiB") }
+}
+
+priv fn run_search(c: Cli, files: Vec<LogFile>, query: str, since: i64, mut errors: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let found = search(files, SearchOptions {
+        query: query.clone(),
+        fold: c.fold,
+        role: c.role,
+        project: c.project.clone(),
+        since_ms: since,
+        limit: c.limit,
+        exhaustive: c.exhaustive,
+        threads: c.threads,
+    })
+    errors.append_move(std.mem.take(mut found.errors))
+    let r = Reader.new()
+    let out = std.bytes.Bytes.new()
+    let projects: Map<u64, str> = Map.new()
+    for h in found.hits {
+        let f = files[h.file]
+        if !projects.contains(h.file) { projects.insert(h.file, r.project(f)) }
+        let project = projects.lookup(h.file) ?? ""
+        if c.json {
+            out.push_str("{\"time\":\"${iso(h.ms)}\",\"agent\":\"${f.agent.name()}\",\"project\":")
+            std.json.push_str(mut out, project)
+            out.push_str(",\"session\":")
+            std.json.push_str(mut out, f.session())
+            out.push_str(",\"role\":\"${h.role.name()}\",\"snippet\":")
+            std.json.push_str(mut out, h.snippet)
+            out.push_str(",\"file\":")
+            std.json.push_str(mut out, f.path)
+            out.push_str("}\n")
+        } else {
+            out.push_str("${local_text(h.ms)}  ${f.agent.name()}  ")
+            push_clean(mut out, last_name(project), true)
+            out.push_str("  ${f.session()}  ${h.role.name()}  ")
+            out.push_str(h.snippet)
+            out.push_byte('\n')
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    if c.limit > 0 && found.matches > found.hits.len() {
+        std.sys.Stdio.eprintln("ses: showing the newest ${found.hits.len()}; there are more (--limit 0 for all)")
+    }
+    note_lines(found.bad_lines, found.long_lines)
+    if found.hits.is_empty() { 1 } else { 0 }
+}
+
+/// The last part of a path in either style, since logs can come from another system.
+pub fn last_name(path: str) -> str {
+    let end = path.len()
+    while end > 1 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end -= 1 }
+    let from = end
+    while from > 0 && path.byte(from - 1) != '/' && path.byte(from - 1) != '\\' { from -= 1 }
+    path[from..end].clone()
+}
+
+priv fn run_show(c: Cli, files: Vec<LogFile>, id: str, mut errors: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let at = find_session(files, id)
+    if at.is_empty() {
+        std.sys.Stdio.eprintln("ses: no session '$id'")
+        return 1
+    }
+    if at.len() > 1 {
+        std.sys.Stdio.eprintln("ses: '$id' matches ${at.len()} sessions:")
+        for i in 0..std.num.min(at.len(), 10) { std.sys.Stdio.eprintln("  ${files[at[i]].session()}  ${files[at[i]].path}") }
+        return 2
+    }
+    let f = files[at[0]]
+    let shown = show(f, ShowOptions { max_bytes: c.max_bytes, max_tool: c.max_tool, tail: c.tail, json: c.json, role: c.role })
+    if !c.json {
+        let r = Reader.new()
+        let head = std.bytes.Bytes.new()
+        push_clean(mut head, "${f.agent.name()}  ${r.project(f)}  ${f.session()}", true)
+        head.push_str("\n\n")
+        std.sys.Stdio.write_out(head)?
+    }
+    std.sys.Stdio.write_out(shown.text)?
+    if shown.cut { std.sys.Stdio.eprintln("ses: output is cut at ${c.max_bytes} bytes (--max-bytes 0 for all, --tail for the end)") }
+    if !shown.error.is_empty() { errors.push(shown.error.clone()) }
+    note_lines(shown.bad_lines, 0)
+    if shown.text.is_empty() { 1 } else { 0 }
+}
+
+priv fn run_usage(c: Cli, files: Vec<LogFile>, since: i64, mut errors: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let u = usage(files, UsageOptions { by: c.by, since_ms: since, project: c.project.clone(), utc: c.utc, exhaustive: c.exhaustive, threads: c.threads })?
+    errors.append_move(std.mem.take(mut u.errors))
+    let name = match c.by { .Day => "day", .Model => "model", .Project => "project" }
+    let out = std.bytes.Bytes.new()
+    if c.json {
+        out.push_str("{\"by\":\"$name\",\"rows\":[")
+        for i in 0..u.rows.len() {
+            if i > 0 { out.push_byte(',') }
+            push_row_json(mut out, u.rows[i])
+        }
+        out.push_str("],\"total\":")
+        push_row_json(mut out, u.total)
+        out.push_str(",\"repeats_ignored\":${u.repeats}}\n")
+    } else {
+        let wide: u64 = 10
+        for row in u.rows { wide = std.num.max(wide, row.key.len()) }
+        push_row(mut out, wide, name, ["input", "cache write", "cache read", "output", "total", "answers"])
+        for row in u.rows { push_row(mut out, wide, row.key, cells(row)) }
+        push_row(mut out, wide, "total", cells(u.total))
+    }
+    std.sys.Stdio.write_out(out)?
+    note_lines(u.bad_lines, u.long_lines)
+    if u.rows.is_empty() { 1 } else { 0 }
+}
+
+priv fn cells(r: Row) -> Vec<str> {
+    [grouped(n) for n in [r.tokens.input, r.tokens.cache_write, r.tokens.cache_read, r.tokens.output, r.tokens.total(), r.answers]]
+}
+
+pub fn grouped(n: u64) -> str {
+    let digits = ""
+    digits.push_u64(n)
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn push_row(mut out: std.bytes.Bytes, wide: u64, key: str, values: Vec<str>) {
+    let from = out.len()
+    push_clean(mut out, key, true)
+    while out.len() - from < wide { out.push_byte(' ') }
+    for v in values {
+        for _ in v.len()..std.num.max(16, v.len()) { out.push_byte(' ') }
+        out.push_byte(' ')
+        out.push_str(v)
+    }
+    out.push_byte('\n')
+}
+
+priv fn push_row_json(mut out: std.bytes.Bytes, r: Row) {
+    out.push_str("{\"key\":")
+    std.json.push_str(mut out, r.key)
+    out.push_str(",\"input\":${r.tokens.input},\"cache_write\":${r.tokens.cache_write},\"cache_read\":${r.tokens.cache_read},\"output\":${r.tokens.output},\"total\":${r.tokens.total()},\"answers\":${r.answers}}")
+}

@@ -1,0 +1,164 @@
+/// `ses search`: newest matching records first.
+namespace ses
+
+pub struct Hit {
+    ms: i64
+    /// Position of the file in the list, and of the line in the file, to order equal times.
+    file: u64
+    role: Role
+    snippet: str
+    project: str = ""
+}
+
+pub struct SearchOptions {
+    query: str
+    fold: bool = true
+    role: Option<Role> = .None
+    project: str = ""
+    since_ms: i64 = std.i64.MIN
+    /// 0 is no limit.
+    limit: u64 = 20
+    exhaustive: bool = false
+    threads: u64
+}
+
+/// What the workers share.
+pub struct Found {
+    hits: Vec<Hit>
+    /// Matching records seen. A lower bound when files were skipped.
+    matches: u64 = 0
+    skipped: u64 = 0
+    bad_lines: u64 = 0
+    long_lines: u64 = 0
+    errors: Vec<str>
+}
+
+const BEFORE: u64 = 60
+const AFTER: u64 = 140
+
+priv fn snippet(text: [u8], hit: (u64, u64)) -> str {
+    let from = char_floor(text, if hit.0 > BEFORE { hit.0 - BEFORE } else { 0 })
+    let to = char_floor(text, std.num.min(hit.1 + AFTER, text.len()))
+    let out = std.bytes.Bytes.new()
+    if from > 0 { out.push_str("...") }
+    push_clean(mut out, text[from..std.num.max(to, from)], true)
+    if to < text.len() { out.push_str("...") }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn newer(a: Hit, b: Hit) -> Ordering {
+    b.ms.cmp(a.ms).then(a.file.cmp(b.file)).then(a.snippet.cmp(b.snippet))
+}
+
+/// Keeps the newest `limit` hits. Answers the oldest time that can still get into a full list.
+priv fn keep_newest(mut hits: Vec<Hit>, limit: u64) -> i64 {
+    hits.sort_by(newer)
+    if hits.len() < limit { return std.i64.MIN }
+    hits.truncate(limit)
+    hits[limit - 1].ms
+}
+
+pub fn contains_fold(hay: str, needle_lower: str) -> bool {
+    let n = hay.len()
+    needle_lower.is_empty() || find_fold(hay, 0, n, needle_lower, true) < n
+}
+
+/// The project of a file matches by its folder name or by its working directory.
+priv fn Reader.project_matches(mut r: Reader, f: LogFile, want_lower: str) -> bool needs { std.sys.Fs } {
+    want_lower.is_empty() || contains_fold(f.top, want_lower) || contains_fold(r.project(f), want_lower)
+}
+
+pub fn search(files: Vec<LogFile>, o: SearchOptions) -> Found needs { std.sys.Fs, std.tasks.Tasks } {
+    let parts = split_parts(files, true)
+    let found = std.sync.Mutex.new(Found { hits: [], errors: [] })
+    let floor = std.sync.Atomic.new<i64>(std.i64.MIN)
+    let next = std.sync.Atomic.new<u64>(0)
+    let want = std.text.lower(o.project)
+    let workers = std.num.min(o.threads, std.num.max(parts.len(), 1))
+    std.tasks.for_n_unordered(workers, workers) { _ =>
+        let r = Reader.new()
+        let sink = Sink { needle: .Some(Needle.new(o.query, o.fold)), want: o.role }
+        let mine: Vec<Hit> = []
+        let errors: Vec<str> = []
+        let matches: u64 = 0
+        let skipped: u64 = 0
+        let bad: u64 = 0
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= parts.len() { break }
+            let part = parts[i]
+            let f = files[part.file]
+            let bound = std.num.max(o.since_ms, floor.load(.Relaxed))
+            if !o.exhaustive && f.newest_ms() < bound {
+                skipped += 1
+                continue
+            }
+            if !r.project_matches(f, want) { continue }
+            let old = mine.len()
+            try {
+                r.each_block(f, part.from, part.to) { block =>
+                    scan_block(mut sink, f.agent, part.file, block, o.since_ms, mut mine, mut matches, mut bad)
+                    true
+                }?
+            } catch {
+                std.sys.IoError { .. } => errors.push("cannot read ${f.path}"),
+                e => errors.push("${f.path}: ${zst_error(e)}; searched the part before it"),
+            }
+            if mine.len() > old && o.limit > 0 {
+                // Publish now: a full list lets every worker skip older files.
+                let low = found.with { mut all =>
+                    all.hits.append_move(std.mem.take(mut mine))
+                    keep_newest(mut all.hits, o.limit)
+                }
+                let _ = raise(floor, low)
+            }
+        }
+        found.with { mut all =>
+            all.hits.append_move(std.mem.take(mut mine))
+            all.matches += matches
+            all.skipped += skipped
+            all.bad_lines += bad
+            all.long_lines += r.long
+            all.errors.append_move(std.mem.take(mut errors))
+        }
+    }
+    let all = std.sync.Mutex.into_inner(move found)
+    let _ = keep_newest(mut all.hits, if o.limit == 0 { std.u64.MAX } else { o.limit })
+    all.errors.sort()
+    all
+}
+
+/// Raises a shared maximum.
+priv fn raise(a: std.sync.Atomic<i64>, v: i64) -> bool {
+    let old = a.load(.Relaxed)
+    while v > old {
+        let (seen, ok) = a.compare_exchange(old, v, .Relaxed, .Relaxed)
+        if ok { return true }
+        old = seen
+    }
+    false
+}
+
+priv fn scan_block(mut s: Sink, agent: Agent, file: u64, d: [u8], since_ms: i64, mut hits: Vec<Hit>, mut matches: u64, mut bad: u64) {
+    let p = Probe {}
+    let from: u64 = 0
+    while from < d.len() {
+        let at = if s.needle is .Some(n) { n.next_candidate(d, from, mut p) } else { d.len() }
+        if at >= d.len() { return }
+        let start = if std.bytes.rfind_byte(d[from..at], '\n') is .Some(nl) { from + nl + 1 } else { from }
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        from = end + 1
+        if end == start { continue }
+        s.hit = .None
+        let ms = try { s.line(agent, d[start..end])? } catch {
+            std.json.Bad { .. } => {
+                bad += 1
+                .None
+            }
+        }
+        if ms is .Some(t) && s.hit is .Some(h) && t >= since_ms {
+            matches += 1
+            hits.push(Hit { ms: t, file, role: s.hit_role, snippet: snippet(s.text, h) })
+        }
+    }
+}

@@ -1,0 +1,341 @@
+/// Reading one log line: what a person or an agent said, or what a tool got and gave.
+namespace ses
+
+@derive(Copy, Eq)
+pub enum Role { User, Assistant, Tool }
+
+pub fn Role.name(r: Role) -> str { match r { .User => "user", .Assistant => "assistant", .Tool => "tool" } }
+
+/// The offset of the quote that ends a JSON string whose text starts at `at`, or the end of `d`.
+pub fn string_end(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() {
+        i = std.bytes.find_byte2(d, i, d.len(), '"', '\\')
+        if i >= d.len() || d[i] == '"' { return i }
+        i += 2
+    }
+    d.len()
+}
+
+/// Appends the text of a raw JSON string. A lone surrogate becomes U+FFFD.
+pub fn unescape(raw: [u8], mut out: std.bytes.Bytes) {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.bytes.find_byte(raw, i, n, '\\')
+        if b > i { out.push_bytes(raw[i..b]) }
+        if b + 1 >= n { return }
+        let c = raw[b + 1]
+        i = b + 2
+        if c != 'u' {
+            out.push_byte(match c { 'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => 8, 'f' => 12, _ => c })
+            continue
+        }
+        let .Some(hi) = hex4(raw, i) else {
+            let _ = out.push_scalar(0xfffd)
+            continue
+        }
+        i += 4
+        let v = hi
+        if hi >= 0xd800 && hi < 0xe000 {
+            v = 0xfffd
+            if hi < 0xdc00 && i + 6 <= n && raw[i] == '\\' && raw[i + 1] == 'u' && hex4(raw, i + 2) is .Some(lo) {
+                if lo >= 0xdc00 && lo < 0xe000 {
+                    v = 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
+                    i += 6
+                }
+            }
+        }
+        let _ = out.push_scalar(v)
+    }
+}
+
+/// What to do with each piece of text: look for the needle, or write it out.
+pub struct Sink {
+    needle: Option<Needle> = .None
+    want: Option<Role> = .None
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    fold: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The hit: where in `text` it is.
+    hit: Option<(u64, u64)> = .None
+    hit_role: Role = .User
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pieces: Vec<Piece> = []
+}
+
+/// A part of `Sink.out`, for `ses show`.
+@derive(Copy)
+pub struct Piece { role: Role, from: u64, to: u64 }
+
+/// Handles one raw string. Answers true when the search of this line is finished.
+priv fn Sink.piece(mut s: Sink, raw: [u8], role: Role) -> bool {
+    if s.want is .Some(w) && w != role { return false }
+    if s.needle is .Some(n) {
+        let plain = std.bytes.find_byte(raw, 0, raw.len(), '\\') == raw.len()
+        if plain {
+            // No escapes: search the raw bytes, and copy only for a hit.
+            let hit = n.find_in(raw, mut s.fold)
+            if hit is .None { return false }
+            s.hit = hit
+            s.text.clear()
+            s.text.push_bytes(raw)
+        } else {
+            s.text.clear()
+            unescape(raw, mut s.text)
+            s.hit = n.find_in(s.text, mut s.fold)
+            if s.hit is .None { return s.nested(role) }
+        }
+        s.hit_role = role
+        return true
+    }
+    s.text.clear()
+    unescape(raw, mut s.text)
+    if s.nested(role) || s.text.is_empty() { return false }
+    let from = s.out.len()
+    s.out.push_bytes(s.text)
+    s.pieces.push(Piece { role, from, to: s.out.len() })
+    false
+}
+
+/// Codex keeps tool arguments as JSON inside a string. Looks at its strings too.
+/// For `show`, answers true when the text was such an object and is written.
+priv fn Sink.nested(mut s: Sink, role: Role) -> bool {
+    if s.text.is_empty() || s.text.byte(0) != '{' { return false }
+    let inner = std.mem.take(mut s.text)
+    let showing = s.needle is .None
+    let out_mark = s.out.len()
+    let piece_mark = s.pieces.len()
+    let done = try {
+        let c = std.json.Cursor.new(inner)
+        let check = c
+        check.skip_value()?
+        if !check.at_end() { false } else { s.strings(c, role)? || showing }
+    } catch { std.json.Bad { .. } => false }
+    if !done {
+        s.out.truncate(out_mark)
+        s.pieces.truncate(piece_mark)
+        // Give the text back to the caller, unless a deeper hit owns it.
+        s.text = move inner
+    }
+    done
+}
+
+/// Every string in a JSON value, at any depth.
+priv fn Sink.strings(mut s: Sink, c: std.json.Cursor, role: Role) -> bool fails { std.json.Bad } {
+    let v = c
+    match v.kind()? {
+        .Str => s.piece(v.as_str_raw()?, role),
+        .Array => {
+            while v.next_elem()? is .Some(e) {
+                if s.strings(e, role)? { return true }
+            }
+            false
+        }
+        .Object => {
+            while v.next_field()? is .Some(f) {
+                if s.strings(f.value, role)? { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn Sink.opt_string(mut s: Sink, c: Option<std.json.Cursor>, role: Role) -> bool fails { std.json.Bad } {
+    if c is .Some(v) && v.kind()? is .Str { return s.piece(v.as_str_raw()?, role) }
+    false
+}
+
+/// A message body: a string, or a list of blocks. Images and unknown blocks are left out.
+priv fn Sink.content(mut s: Sink, c: std.json.Cursor, role: Role) -> bool fails { std.json.Bad } {
+    let v = c
+    let kind = v.kind()?
+    if kind is .Str { return s.piece(v.as_str_raw()?, role) }
+    if !(kind is .Array) { return false }
+    while v.next_elem()? is .Some(b) {
+        if b.kind()? is .Str {
+            if s.piece(b.as_str_raw()?, role) { return true }
+            continue
+        }
+        if s.block(b, role)? { return true }
+    }
+    false
+}
+
+priv fn Sink.block(mut s: Sink, b: std.json.Cursor, role: Role) -> bool fails { std.json.Bad } {
+    if !(b.kind()? is .Object) { return false }
+    let kind = b.opt_str_raw("type")? ?? b""
+    if is_one_of(kind, "text input_text output_text summary_text reasoning_text") {
+        return s.opt_string(b.opt_field("text")?, role)?
+    }
+    if kind.eq("thinking") { return s.opt_string(b.opt_field("thinking")?, .Assistant)? }
+    if is_one_of(kind, "tool_use server_tool_use mcp_tool_use") {
+        if s.opt_string(b.opt_field("name")?, .Tool)? { return true }
+        if b.opt_field("input")? is .Some(input) { return s.strings(input, .Tool)? }
+        return false
+    }
+    if kind.ends_with("tool_result") {
+        if b.opt_field("content")? is .Some(body) { return s.content(body, .Tool)? }
+    }
+    false
+}
+
+priv fn is_one_of(word: [u8], list: str) -> bool {
+    if word.is_empty() { return false }
+    for w in list.split(" ") {
+        if word.eq(w) { return true }
+    }
+    false
+}
+
+/// Milliseconds since 1970 for the fixed form `2026-12-25T10:11:12.345Z`; 0 when it is not a time.
+pub fn parse_ms(raw: [u8]) -> i64 {
+    if raw.is_empty() { return 0 }
+    try { std.time.parse_rfc3339(std.text.from_utf8_slice(raw)?)?.ns / 1_000_000 } catch { std.Malformed { .. } => 0 }
+}
+
+/// One member of the outer object of a line, as offsets into the line. For a string value,
+/// `from..to` is the text between the quotes.
+@derive(Copy)
+pub struct Member { key_from: u64, key_to: u64, from: u64, to: u64, text: bool }
+
+pub fn Member.is(m: Member, line: [u8], key: str) -> bool { line[m.key_from..m.key_to].eq(key) }
+
+priv fn blanks(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i < d.len() && (d[i] == ' ' || d[i] == '\t' || d[i] == '\r' || d[i] == '\n') { i += 1 }
+    i
+}
+
+priv fn not_json(at: u64) -> std.json.Bad {
+    std.json.Bad { at, expected: "a member of an object", found: .Other }
+}
+
+/// The member after `at` (0 to start), or `.None` at the end of the object.
+pub fn next_member(d: [u8], mut at: u64) -> Option<Member> fails { std.json.Bad } {
+    let first = at == 0
+    let i = blanks(d, at)
+    if i < d.len() && d[i] == '}' && !first { return .None }
+    let opener: u8 = if first { '{' } else { ',' }
+    if i >= d.len() || d[i] != opener { fail not_json(i) }
+    i = blanks(d, i + 1)
+    if first && i < d.len() && d[i] == '}' { return .None }
+    if i >= d.len() || d[i] != '"' { fail not_json(i) }
+    let key_to = string_end(d, i + 1)
+    let colon = blanks(d, std.num.min(key_to + 1, d.len()))
+    if colon >= d.len() || d[colon] != ':' { fail not_json(colon) }
+    let from = blanks(d, colon + 1)
+    let to = from
+    std.json.skip_value(d, mut to)?
+    at = to
+    let text = d[from] == '"'
+    let cut: u64 = if text { 1 } else { 0 }
+    .Some(Member { key_from: i + 1, key_to, from: from + cut, to: to - cut, text })
+}
+
+/// Gives the text pieces of one line to `s`. Answers the line's time when the line is a message.
+/// Records that only repeat messages (request blobs, UI events, compaction copies) are left out.
+pub fn Sink.line(mut s: Sink, agent: Agent, line: [u8]) -> Option<i64> fails { std.json.Bad } {
+    let pos: u64 = 0
+    let body: Option<Member> = .None
+    let time: [u8] = b""
+    let kind: [u8] = b""
+    while next_member(line, mut pos)? is .Some(f) {
+        if f.is(line, "type") {
+            kind = line[f.from..f.to]
+            let known = if agent == .Codex { kind.eq("response_item") } else { is_one_of(kind, "user assistant attachment") }
+            if !known { return .None }
+        } else if f.is(line, "timestamp") {
+            if f.text { time = line[f.from..f.to] }
+        } else if f.is(line, "payload") || f.is(line, "message") || f.is(line, "attachment") {
+            body = .Some(f)
+        }
+    }
+    let .Some(at) = body else { return .None }
+    let b = std.json.Cursor.new(line[at.from..at.to])
+    if kind.is_empty() || at.text || !(b.kind()? is .Object) { return .None }
+    let _ = if agent == .Codex { s.codex(b)? } else { s.claude(b, kind)? }
+    .Some(parse_ms(time))
+}
+
+priv fn Sink.claude(mut s: Sink, b: std.json.Cursor, kind: [u8]) -> bool fails { std.json.Bad } {
+    if kind.eq("attachment") {
+        // A message that the user sent while the agent worked.
+        if !(b.opt_str_raw("type")? ?? b"").eq("queued_command") { return false }
+        if b.opt_field("prompt")? is .Some(p) { return s.content(p, .User)? }
+        return false
+    }
+    if b.opt_field("content")? is .Some(body) {
+        return s.content(body, if kind.eq("user") { Role.User } else { Role.Assistant })?
+    }
+    false
+}
+
+priv fn Sink.codex(mut s: Sink, b: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let kind = b.opt_str_raw("type")? ?? b""
+    if kind.eq("message") {
+        let who = b.opt_str_raw("role")? ?? b""
+        let role: Role = if who.eq("user") { .User } else if who.eq("assistant") { .Assistant } else { return false }
+        if b.opt_field("content")? is .Some(body) { return s.content(body, role)? }
+        return false
+    }
+    if kind.eq("reasoning") {
+        if b.opt_field("summary")? is .Some(body) && s.content(body, .Assistant)? { return true }
+        if b.opt_field("content")? is .Some(body) { return s.content(body, .Assistant)? }
+        return false
+    }
+    if kind.eq("agent_message") {
+        if b.opt_field("content")? is .Some(body) { return s.content(body, .Assistant)? }
+        return false
+    }
+    if kind.ends_with("_call") {
+        if s.opt_string(b.opt_field("name")?, .Tool)? { return true }
+        for key in ["arguments", "input", "action"] {
+            if b.opt_field(key)? is .Some(v) && s.strings(v, .Tool)? { return true }
+        }
+        return false
+    }
+    if kind.ends_with("_output") && b.opt_field("output")? is .Some(v) {
+        return if v.kind()? is .Array { s.content(v, .Tool)? } else { s.strings(v, .Tool)? }
+    }
+    false
+}
+
+/// Appends `d` for a terminal: no control characters, and with `one_line`, runs of blanks as one space.
+pub fn push_clean(mut out: std.bytes.Bytes, d: [u8], one_line: bool) {
+    let blank = false
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        // C1 controls are U+0080 to U+009F.
+        let c1 = c == 0xc2 && i + 1 < d.len() && d[i + 1] < 0xa0
+        if c1 {
+            i += 2
+            continue
+        }
+        i += 1
+        if c == 27 && i < d.len() && d[i] == '[' {
+            // A colour or cursor code ends at the first byte from `@` to `~`.
+            i += 1
+            while i < d.len() && d[i] >= 32 && d[i] < 64 { i += 1 }
+            i += 1
+            continue
+        }
+        if one_line && (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+            if !blank { out.push_byte(' ') }
+            blank = true
+            continue
+        }
+        if (c < 32 && c != '\n' && c != '\t') || c == 127 { continue }
+        blank = false
+        out.push_byte(c)
+    }
+}
+
+/// The nearest start of a character at or before `at`.
+pub fn char_floor(d: [u8], at: u64) -> u64 {
+    if at >= d.len() { return d.len() }
+    let i = at
+    while i > 0 && d[i] & 0xc0 == 0x80 { i -= 1 }
+    i
+}

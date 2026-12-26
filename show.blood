@@ -1,0 +1,132 @@
+/// `ses show`: one session as text.
+namespace ses
+
+pub struct ShowOptions {
+    /// Cap on the output, 0 for none.
+    max_bytes: u64 = 65_536
+    /// Cap on one piece of tool text, 0 for none.
+    max_tool: u64 = 600
+    /// Show the end of the session and not its start.
+    tail: bool = false
+    json: bool = false
+    role: Option<Role> = .None
+}
+
+/// Files whose session id is `id`, else those whose id starts with it.
+pub fn find_session(files: Vec<LogFile>, id: str) -> Vec<u64> {
+    let want = std.text.lower(id)
+    let exact: Vec<u64> = []
+    let near: Vec<u64> = []
+    for i in 0..files.len() {
+        let s = std.text.lower(files[i].session())
+        if s == want { exact.push(i) } else if s.starts_with(want) { near.push(i) }
+    }
+    if exact.is_empty() { near } else { exact }
+}
+
+pub struct Shown { text: std.bytes.Bytes, cut: bool = false, bad_lines: u64 = 0, error: str = "" }
+
+pub fn show(f: LogFile, o: ShowOptions) -> Shown needs { std.sys.Fs, std.sys.Clock } {
+    let r = Reader.new()
+    let sink = Sink { want: o.role }
+    let res = Shown { text: std.bytes.Bytes.new() }
+    try {
+        r.each_block(f, 0, std.u64.MAX) { block =>
+            let at: u64 = 0
+            while at < block.len() {
+                let end = std.bytes.find_byte(block, at, block.len(), '\n')
+                show_line(mut sink, f.agent, block[at..end], o, mut res)
+                at = end + 1
+                if o.max_bytes == 0 || res.text.len() <= o.max_bytes { continue }
+                res.cut = true
+                if !o.tail {
+                    res.text.truncate(cut_at(res.text, o.max_bytes, o.json))
+                    return false
+                }
+                // Drop old text in large steps, so the cost stays linear.
+                if res.text.len() > o.max_bytes * 2 { drop_front(mut res.text, o) }
+            }
+            true
+        }?
+    } catch {
+        std.sys.IoError { .. } => { res.error = "cannot read ${f.path}" }
+        e => { res.error = "${f.path}: ${zst_error(e)}; showing the part before it" }
+    }
+    if o.tail && o.max_bytes > 0 && res.text.len() > o.max_bytes { drop_front(mut res.text, o) }
+    res
+}
+
+/// JSON output is only cut between lines, so every line stays valid.
+priv fn cut_at(d: [u8], max: u64, json: bool) -> u64 {
+    if !json { return char_floor(d, max) }
+    if std.bytes.rfind_byte(d[0..max], '\n') is .Some(nl) { nl + 1 } else { 0 }
+}
+
+priv fn drop_front(mut text: std.bytes.Bytes, o: ShowOptions) {
+    let n = text.len()
+    let from = n - o.max_bytes
+    // Continue at a line start.
+    let nl = std.bytes.find_byte(text, from, n, '\n')
+    text.consume(if nl < n { nl + 1 } else if o.json { n } else { char_floor(text, from) })
+}
+
+priv fn show_line(mut s: Sink, agent: Agent, line: [u8], o: ShowOptions, mut res: Shown) needs { std.sys.Clock } {
+    if line.is_empty() { return }
+    s.out.clear()
+    s.pieces.clear()
+    let ms = try { s.line(agent, line)? } catch {
+        std.json.Bad { .. } => {
+            res.bad_lines += 1
+            .None
+        }
+    }
+    let .Some(t) = ms else { return }
+    let i: u64 = 0
+    while i < s.pieces.len() {
+        // Pieces of one role in one record go under one heading.
+        let role = s.pieces[i].role
+        if o.json {
+            res.text.push_str("{\"time\":\"${iso(t)}\",\"role\":\"${role.name()}\",\"text\":")
+        } else {
+            res.text.push_str("[${local_text(t)}] ${role.name()}\n")
+        }
+        let body = std.bytes.Bytes.new()
+        while i < s.pieces.len() && s.pieces[i].role == role {
+            let piece = s.pieces[i]
+            let all = piece.to - piece.from
+            let max = if role == .Tool && o.max_tool > 0 && all > o.max_tool { o.max_tool } else { all }
+            let d: [u8] = s.out.view_range(piece.from, piece.to)
+            let end = char_floor(d, max)
+            if !body.is_empty() { body.push_byte('\n') }
+            if o.json { body.push_bytes(d[0..end]) } else { push_clean(mut body, d[0..end], false) }
+            if end < all { body.push_str(" ...[${all - end} more bytes]") }
+            i += 1
+        }
+        if o.json {
+            std.json.push_str(mut res.text, std.text.from_utf8_lossy(body))
+            res.text.push_str("}\n")
+        } else {
+            res.text.push_bytes(body)
+            res.text.push_str("\n\n")
+        }
+    }
+}
+
+pub fn iso(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+
+priv fn two(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    out.push_u64(n)
+}
+
+/// Local time to the minute. UTC when the machine has no time zone.
+pub fn local_text(ms: i64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ms * 1_000_000 }
+    let d = try { std.time.local(t)? } catch { std.sys.IoError { .. } => std.time.utc(t) }
+    let out = std.time.format_date(d.date)
+    out.push(" ")
+    two(mut out, d.time.hour.to_u64())
+    out.push(":")
+    two(mut out, d.time.minute.to_u64())
+    out
+}

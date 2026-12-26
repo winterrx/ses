@@ -1,0 +1,339 @@
+/// `ses usage`: token totals. One model answer counts once, wherever and however often it is logged.
+namespace ses
+
+@derive(Copy, Eq)
+pub enum By { Day, Model, Project }
+
+@derive(Copy, Eq)
+pub struct Tokens { input: u64 = 0, cache_write: u64 = 0, cache_read: u64 = 0, output: u64 = 0 }
+
+pub fn Tokens.total(t: Tokens) -> u64 { sat(sat(t.input, t.cache_write), sat(t.cache_read, t.output)) }
+
+/// Adds without a trap: a bad log can hold any number.
+priv fn sat(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+
+priv fn Tokens.add(mut t: Tokens, o: Tokens) {
+    t.input = sat(t.input, o.input)
+    t.cache_write = sat(t.cache_write, o.cache_write)
+    t.cache_read = sat(t.cache_read, o.cache_read)
+    t.output = sat(t.output, o.output)
+}
+
+/// Claude logs one answer many times while it grows: the largest counts are the final ones.
+priv fn Tokens.grow(mut t: Tokens, o: Tokens) {
+    t.input = std.num.max(t.input, o.input)
+    t.cache_write = std.num.max(t.cache_write, o.cache_write)
+    t.cache_read = std.num.max(t.cache_read, o.cache_read)
+    t.output = std.num.max(t.output, o.output)
+}
+
+/// One model answer.
+pub struct Entry { key: str, ms: i64, model: str, file: u64, tokens: Tokens }
+
+pub struct Row { key: str, tokens: Tokens = Tokens {}, answers: u64 = 0 }
+
+pub struct UsageOptions { by: By = .Day, since_ms: i64 = std.i64.MIN, project: str = "", utc: bool = false, exhaustive: bool = false, threads: u64 }
+
+pub struct Usage { rows: Vec<Row>, total: Row, repeats: u64 = 0, bad_lines: u64 = 0, long_lines: u64 = 0, errors: Vec<str> }
+
+/// What one file says while it is read from start to end.
+priv struct FileState {
+    model: str = ""
+    /// The total of the last `token_count`: Codex repeats it without a new answer.
+    last_total: str = ""
+    /// A `token_usage_record` came, and its `token_count` did not come yet.
+    recorded: bool = false
+    /// The session that this one was forked from.
+    parent: str = ""
+}
+
+priv struct Gathered { entries: Vec<Entry> = [], parents: Vec<str> = [], errors: Vec<str> = [], bad: u64 = 0, long: u64 = 0 }
+
+priv fn push_entry(mut out: Vec<Entry>, move e: Entry) {
+    if e.tokens.total() == 0 { return }
+    if out.len() > 0 {
+        let i = out.len() - 1
+        if out[i].key == e.key && out[i].file == e.file {
+            out[i].tokens.grow(e.tokens)
+            return
+        }
+    }
+    out.push(move e)
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) && v.kind()? is .Number { return try { v.as_u64()? } catch { std.json.Bad { .. } => 0 } }
+    0
+}
+
+priv fn text_of(raw: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    unescape(raw, mut b)
+    std.text.from_utf8_lossy(b)
+}
+
+/// Codex counts cached tokens inside `input_tokens`; Claude does not. This is the Claude form.
+priv fn codex_tokens(u: std.json.Cursor) -> Tokens fails { std.json.Bad } {
+    let input = number(u, "input_tokens")?
+    let read = std.num.min(number(u, "cached_input_tokens")?, input)
+    let write = std.num.min(number(u, "cache_write_input_tokens")?, input - read)
+    Tokens { input: input - read - write, cache_write: write, cache_read: read, output: number(u, "output_tokens")? }
+}
+
+priv fn claude_line(line: [u8], file: u64, mut out: Vec<Entry>) fails { std.json.Bad } {
+    let pos: u64 = 0
+    let message: Option<Member> = .None
+    let kind: [u8] = b""
+    let time: [u8] = b""
+    let uuid: [u8] = b""
+    while next_member(line, mut pos)? is .Some(f) {
+        if f.is(line, "type") {
+            kind = line[f.from..f.to]
+            if !kind.eq("assistant") { return }
+        } else if f.is(line, "message") {
+            message = .Some(f)
+        } else if f.is(line, "timestamp") {
+            time = line[f.from..f.to]
+        } else if f.is(line, "uuid") {
+            uuid = line[f.from..f.to]
+        }
+    }
+    let .Some(at) = message else { return }
+    let m = std.json.Cursor.new(line[at.from..at.to])
+    if kind.is_empty() || at.text || !(m.kind()? is .Object) { return }
+    let .Some(u) = m.opt_field("usage")? else { return }
+    if !(u.kind()? is .Object) { return }
+    let tokens = Tokens {
+        input: number(u, "input_tokens")?,
+        cache_write: number(u, "cache_creation_input_tokens")?,
+        cache_read: number(u, "cache_read_input_tokens")?,
+        output: number(u, "output_tokens")?,
+    }
+    let id = m.opt_str_raw("id")? ?? b""
+    let key = text_of(if id.is_empty() { uuid } else { id })
+    push_entry(mut out, Entry { key, ms: parse_ms(time), model: text_of(m.opt_str_raw("model")? ?? b"unknown"), file, tokens })
+}
+
+priv fn codex_line(line: [u8], file: u64, mut st: FileState, mut out: Vec<Entry>) fails { std.json.Bad } {
+    let pos: u64 = 0
+    let payload: Option<Member> = .None
+    let kind: [u8] = b""
+    let time: [u8] = b""
+    while next_member(line, mut pos)? is .Some(f) {
+        if f.is(line, "type") {
+            kind = line[f.from..f.to]
+            if !is_one_of(kind, "event_msg token_usage_record turn_context session_meta") { return }
+        } else if f.is(line, "payload") {
+            payload = .Some(f)
+        } else if f.is(line, "timestamp") {
+            time = line[f.from..f.to]
+        }
+    }
+    let .Some(at) = payload else { return }
+    let p = std.json.Cursor.new(line[at.from..at.to])
+    if at.text || !(p.kind()? is .Object) { return }
+    if kind.eq("turn_context") {
+        if p.opt_str_raw("model")? is .Some(m) { st.model = text_of(m) }
+    } else if kind.eq("session_meta") {
+        if st.parent.is_empty() && p.opt_str_raw("forked_from_id")? is .Some(id) { st.parent = text_of(id) }
+    } else if kind.eq("token_usage_record") {
+        let .Some(u) = p.opt_field("usage")? else { return }
+        let id = p.opt_str_raw("response_id")? ?? b""
+        if id.is_empty() { return }
+        st.recorded = true
+        let model = if p.opt_str_raw("model")? is .Some(m) { text_of(m) } else { st.model.clone() }
+        push_entry(mut out, Entry { key: text_of(id), ms: parse_ms(time), model, file, tokens: codex_tokens(u)? })
+    } else if (p.opt_str_raw("type")? ?? b"").eq("token_count") {
+        let .Some(info) = p.opt_field("info")? else { return }
+        if !(info.kind()? is .Object) { return }
+        let .Some(all) = info.opt_field("total_token_usage")? else { return }
+        let .Some(last) = info.opt_field("last_token_usage")? else { return }
+        let total = usage_key(all)?
+        if total == st.last_total { return }
+        st.last_total = total.clone()
+        if st.recorded {
+            // The record before this event was the same answer.
+            st.recorded = false
+            return
+        }
+        // Old logs have no answer id. A forked session copies the events of its parent with new
+        // times, but the running total with the last count stays the same: that is the id.
+        let key = "count:$total:${usage_key(last)?}"
+        let model = if st.model.is_empty() { "unknown" } else { st.model.clone() }
+        push_entry(mut out, Entry { key, ms: parse_ms(time), model, file, tokens: codex_tokens(last)? })
+    }
+}
+
+priv fn usage_key(u: std.json.Cursor) -> str fails { std.json.Bad } {
+    "${number(u, "input_tokens")?}/${number(u, "cached_input_tokens")?}/${number(u, "output_tokens")?}/${number(u, "reasoning_output_tokens")?}/${number(u, "total_tokens")?}"
+}
+
+/// Parses only the lines of `d` that hold one of `marks`.
+priv fn marked_lines(d: [u8], marks: Vec<str>, line: [u8] -> () from { line }) {
+    let n = d.len()
+    let at: Vec<u64> = [std.bytes.find(d, 0, n, m) for m in marks]
+    let from: u64 = 0
+    loop {
+        let first = n
+        for k in 0..at.len() {
+            if at[k] < from { at[k] = std.bytes.find(d, from, n, marks[k]) }
+            first = std.num.min(first, at[k])
+        }
+        if first >= n { return }
+        let start = if std.bytes.rfind_byte(d[from..first], '\n') is .Some(nl) { from + nl + 1 } else { from }
+        let end = std.bytes.find_byte(d, first, n, '\n')
+        line(d[start..end])
+        if end >= n { return }
+        from = end + 1
+    }
+}
+
+priv fn gather(files: Vec<LogFile>, pick: Vec<u64>, threads: u64) -> Gathered needs { std.sys.Fs, std.tasks.Tasks } {
+    let chosen: Vec<LogFile> = [files[i].clone() for i in pick]
+    // A Codex file is read in order by one worker: its lines depend on the lines before.
+    let parts = split_parts(chosen, false)
+    let shared = std.sync.Mutex.new(Gathered {})
+    let next = std.sync.Atomic.new<u64>(0)
+    let workers = std.num.min(threads, std.num.max(parts.len(), 1))
+    std.tasks.for_n_unordered(workers, workers) { _ =>
+        let r = Reader.new()
+        let g = Gathered {}
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= parts.len() { break }
+            let part = parts[i]
+            let f = chosen[part.file]
+            let id = pick[part.file]
+            let codex = f.agent == .Codex
+            let marks: Vec<str> = if codex { ["\"token_", "\"turn_context\"", "\"session_meta\""] } else { ["\"usage\""] }
+            let st = FileState {}
+            try {
+                r.each_block(f, part.from, part.to) { block =>
+                    marked_lines(block, marks) { line =>
+                        try {
+                            if codex { codex_line(line, id, mut st, mut g.entries)? } else { claude_line(line, id, mut g.entries)? }
+                        } catch { std.json.Bad { .. } => { g.bad += 1 } }
+                    }
+                    true
+                }?
+            } catch {
+                std.sys.IoError { .. } => g.errors.push("cannot read ${f.path}"),
+                e => g.errors.push("${f.path}: ${zst_error(e)}; counted the part before it"),
+            }
+            if !st.parent.is_empty() { g.parents.push(st.parent.clone()) }
+        }
+        g.long = r.long
+        shared.with { mut all =>
+            all.entries.append_move(std.mem.take(mut g.entries))
+            all.parents.append_move(std.mem.take(mut g.parents))
+            all.errors.append_move(std.mem.take(mut g.errors))
+            all.bad += g.bad
+            all.long += g.long
+        }
+    }
+    std.sync.Mutex.into_inner(move shared)
+}
+
+pub fn usage(files: Vec<LogFile>, o: UsageOptions) -> Usage needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let taken: Vec<bool> = Vec.filled(files.len(), false)
+    let pick: Vec<u64> = []
+    for i in 0..files.len() {
+        if o.exhaustive || files[i].newest_ms() >= o.since_ms {
+            pick.push(i)
+            taken[i] = true
+        }
+    }
+    let g = gather(files, pick, o.threads)
+    // A fork repeats its parent's counts with new times. If the parent was left out as too old,
+    // read it now, so those counts get their true, older time.
+    let ids: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for i in 0..files.len() {
+        if files[i].agent == .Codex { ids.insert(files[i].session(), i) }
+    }
+    while !g.parents.is_empty() {
+        let more: Vec<u64> = []
+        for p in g.parents {
+            if ids.get_cloned_str(p) is .Some(i) && !taken[i] {
+                taken[i] = true
+                more.push(i)
+            }
+        }
+        g.parents.clear()
+        if more.is_empty() { break }
+        let extra = gather(files, more, o.threads)
+        g.entries.append_move(std.mem.take(mut extra.entries))
+        g.parents.append_move(std.mem.take(mut extra.parents))
+        g.errors.append_move(std.mem.take(mut extra.errors))
+        g.bad += extra.bad
+        g.long += extra.long
+    }
+    let res = Usage { rows: [], total: Row { key: "total" }, bad_lines: g.bad, long_lines: g.long, errors: std.mem.take(mut g.errors) }
+    res.errors.sort()
+    let once = merge(std.mem.take(mut g.entries), mut res.repeats)?
+    let want = std.text.lower(o.project)
+    let need_project = o.by == .Project || !want.is_empty()
+    let projects: Vec<Option<str>> = Vec.filled(files.len(), .None)
+    let r = Reader.new()
+    let index: std.SecureMap<str, u64> = std.SecureMap.new()?
+    let zone = Zone {}
+    for e in once {
+        if e.ms < o.since_ms { continue }
+        if need_project && projects[e.file] is .None { projects[e.file] = .Some(r.project(files[e.file])) }
+        let project = projects[e.file].clone() ?? ""
+        if !want.is_empty() && !contains_fold(project, want) && !contains_fold(files[e.file].top, want) { continue }
+        let key: str = match o.by {
+            .Day => zone.day(e.ms, o.utc),
+            .Model => e.model.clone(),
+            .Project => project,
+        }
+        let at = index.ensure_str(key, res.rows.len())
+        let row = index.values_view()[at]
+        if row == res.rows.len() { res.rows.push(Row { key }) }
+        res.rows[row].tokens.add(e.tokens)
+        res.rows[row].answers += 1
+        res.total.tokens.add(e.tokens)
+        res.total.answers += 1
+    }
+    if o.by == .Day {
+        res.rows.sort_by { a, b => a.key.cmp(b.key) }
+    } else {
+        res.rows.sort_by { a, b => b.tokens.total().cmp(a.tokens.total()).then(a.key.cmp(b.key)) }
+    }
+    res
+}
+
+/// One entry per key: the largest counts, and the time, file and model of the earliest copy.
+priv fn merge(move entries: Vec<Entry>, mut repeats: u64) -> Vec<Entry> needs { std.sys.Random } fails { std.sys.IoError } {
+    let index: std.SecureMap<str, u64> = std.SecureMap.with_capacity(entries.len())?
+    let out: Vec<Entry> = []
+    for e in move entries {
+        let at = index.ensure_str(e.key, out.len())
+        let i = index.values_view()[at]
+        if i == out.len() {
+            out.push(move e)
+            continue
+        }
+        repeats += 1
+        out[i].tokens.grow(e.tokens)
+        // `file` breaks a tie, so the answer does not depend on thread timing.
+        if e.ms < out[i].ms || (e.ms == out[i].ms && e.file < out[i].file) {
+            out[i].ms = e.ms
+            out[i].file = e.file
+            out[i].model = e.model.clone()
+        }
+    }
+    out
+}
+
+/// The zone offset changes at most on the hour, so one lookup serves entries of the same hour.
+priv struct Zone { hour: i64 = std.i64.MIN, offset: i64 = 0 }
+
+priv fn Zone.day(mut z: Zone, ms: i64, utc: bool) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ms * 1_000_000 }
+    if utc { return std.time.format_date(std.time.utc(t).date) }
+    if ms / 3_600_000 != z.hour {
+        z.hour = ms / 3_600_000
+        z.offset = try { std.sys.Clock.zone_offset(t)? } catch { std.sys.IoError { .. } => 0 }
+    }
+    std.time.format_date(std.time.at_offset(t, z.offset).date)
+}

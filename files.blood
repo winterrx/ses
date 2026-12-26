@@ -1,0 +1,290 @@
+/// Finding log files and reading them as whole lines, plain or Zstandard.
+namespace ses
+
+const CHUNK: u64 = 1_048_576
+/// A line longer than this is skipped and reported, to bound memory.
+const MAX_LINE: u64 = 268_435_456
+/// The same window limit as the `zstd` command without `--long`.
+const MAX_WINDOW: u64 = 134_217_728
+/// Large plain files are read in parts of this size by different threads.
+const PART: u64 = 33_554_432
+/// Codex sets a file's time to the start of the last turn, not to its last record.
+/// Turns were up to 10 hours long in a sample, so 48 hours is the margin.
+const CODEX_LAG_MS: i64 = 172_800_000
+const CLAUDE_LAG_MS: i64 = 600_000
+
+@derive(Copy, Eq)
+pub enum Agent { Claude, Codex }
+
+pub fn Agent.name(a: Agent) -> str { match a { .Claude => "claude", .Codex => "codex" } }
+
+pub struct LogFile {
+    agent: Agent
+    path: str
+    /// The file name without `.jsonl` or `.jsonl.zst`.
+    stem: str
+    /// The folder under the root: for Claude, the project.
+    top: str
+    zst: bool
+    size: u64 = 0
+    mtime_ms: i64 = 0
+}
+
+/// No record in the file should be newer than this.
+pub fn LogFile.newest_ms(f: LogFile) -> i64 {
+    f.mtime_ms + if f.agent == .Codex { CODEX_LAG_MS } else { CLAUDE_LAG_MS }
+}
+
+/// The id to give to `ses show`: Codex names end in a UUID, Claude names are the id.
+pub fn LogFile.session(f: LogFile) -> str {
+    let n = f.stem.len()
+    if f.agent == .Codex && n > 36 && f.stem.is_char_boundary(n - 36) { f.stem[n - 36..n].clone() } else { f.stem.clone() }
+}
+
+pub struct Roots { claude: str, codex: str, agent: Option<Agent> = .None }
+
+priv fn collect(root: str, agent: Agent, mut out: Vec<LogFile>, mut errors: Vec<str>) needs { std.sys.Fs } {
+    let stack: Vec<(str, str)> = [(root.clone(), "")]
+    while (try stack.pop()).ok() is .Some(item) {
+        let (dir, top) = item
+        let entries = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound && dir == root) { errors.push("cannot list $dir") }
+                continue
+            }
+        }
+        let names: Set<str> = Set.new()
+        for e in entries {
+            if e.name.ends_with(".jsonl") { let _ = names.insert(e.name.clone()) }
+        }
+        for e in entries {
+            let path = std.path.join(dir, e.name)
+            if e.kind == .Dir {
+                stack.push((path, if top.is_empty() { e.name.clone() } else { top.clone() }))
+                continue
+            }
+            if e.kind != .File { continue }
+            let zst = agent == .Codex && e.name.ends_with(".jsonl.zst")
+            if !zst && !e.name.ends_with(".jsonl") { continue }
+            let cut: u64 = if zst { 10 } else { 6 }
+            let stem = e.name[0..e.name.len() - cut].clone()
+            // While Codex compresses a log, both forms exist: read the plain one.
+            if zst && names.contains("$stem.jsonl") { continue }
+            out.push(LogFile { agent, path, stem, top: top.clone(), zst })
+        }
+    }
+}
+
+/// All log files, newest first. A missing root has no files; both missing is for the caller to report.
+pub fn discover(roots: Roots, threads: u64, mut errors: Vec<str>) -> Vec<LogFile> needs { std.sys.Fs, std.tasks.Tasks } {
+    let files: Vec<LogFile> = []
+    if roots.agent != .Some(Agent.Codex) { collect(roots.claude, .Claude, mut files, mut errors) }
+    if roots.agent != .Some(Agent.Claude) { collect(roots.codex, .Codex, mut files, mut errors) }
+    if files.is_empty() { return files }
+    let stats = std.tasks.for_n_bounded(files.len(), threads) { i =>
+        try {
+            let s = std.sys.Fs.stat(files[i].path)?
+            (s.len, s.modified.ns / 1_000_000)
+        } catch { std.sys.IoError { .. } => (0u64, 0i64) }
+    }
+    for i in 0..files.len() {
+        files[i].size = stats[i].0
+        files[i].mtime_ms = stats[i].1
+    }
+    files.sort_by { a, b => b.mtime_ms.cmp(a.mtime_ms).then(a.path.cmp(b.path)) }
+    files
+}
+
+@derive(Copy)
+pub struct Part { file: u64, from: u64, to: u64 }
+
+/// Work items in the order of `files`; within a large plain file, its end first (newest records).
+pub fn split_parts(files: Vec<LogFile>, split_codex: bool) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    for i in 0..files.len() {
+        let f = files[i]
+        if f.zst || f.size <= PART || (f.agent == .Codex && !split_codex) {
+            parts.push(Part { file: i, from: 0, to: std.u64.MAX })
+            continue
+        }
+        let n = (f.size + PART - 1) / PART
+        for k in 0..n {
+            let j = n - 1 - k
+            // The last part has no end, so it also takes what was added after the listing.
+            parts.push(Part { file: i, from: j * PART, to: if j + 1 == n { std.u64.MAX } else { (j + 1) * PART } })
+        }
+    }
+    parts
+}
+
+/// Buffers that one worker keeps between files.
+pub struct Reader {
+    buf: std.bytes.Bytes
+    raw: std.bytes.Bytes
+    zst: std.compress.zstd.Decoder
+    /// Lines over `MAX_LINE` that were skipped.
+    long: u64 = 0
+}
+
+pub fn Reader.new() -> Reader {
+    let opts = std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: MAX_WINDOW, reject_large_window: true }
+    Reader { buf: std.bytes.Bytes.new(), raw: std.bytes.Bytes.new(), zst: std.compress.zstd.Decoder.with_options(opts) }
+}
+
+/// Gives `on` all whole lines in `buf` that are complete, and keeps the rest. `seen` bytes of `buf`
+/// hold no line end. `skip` drops bytes up to the next line end. `on` answers false to stop.
+priv fn Reader.emit(mut r: Reader, mut skip: bool, mut seen: u64, on: [u8] -> bool from { on }) -> bool {
+    let n = r.buf.len()
+    if skip {
+        let nl = std.bytes.find_byte(r.buf, 0, n, '\n')
+        if nl == n {
+            r.buf.clear()
+            return true
+        }
+        r.buf.consume(nl + 1)
+        skip = false
+        seen = 0
+        n = r.buf.len()
+    }
+    let tail: [u8] = r.buf.view_range(seen, n)
+    if std.bytes.rfind_byte(tail, '\n') is .Some(at) {
+        let whole = seen + at + 1
+        let more = on(r.buf.view_range(0, whole))
+        r.buf.consume(whole)
+        seen = r.buf.len()
+        return more
+    }
+    seen = n
+    if n > MAX_LINE {
+        r.long += 1
+        r.buf.clear()
+        seen = 0
+        skip = true
+    }
+    true
+}
+
+/// Reads the lines of `f` that start in `[from, to)` and gives them to `on` in blocks of whole lines
+/// (the last line may have no line end). `on` answers false to stop early.
+pub fn Reader.each_block(mut r: Reader, f: LogFile, from: u64, to: u64, on: [u8] -> bool from { on }) needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    r.buf.clear()
+    let fd = std.sys.Fs.open(f.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if f.zst {
+        r.read_zst(fd, on)?
+    } else {
+        r.read_plain(fd, from, to, on)?
+    }
+}
+
+priv fn Reader.read_plain(mut r: Reader, fd: std.os.Fd, from: u64, to: u64, on: [u8] -> bool from { on }) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // One byte earlier, so a line that starts exactly at `from` is found by the line end before it.
+    let pos = if from > 0 { from - 1 } else { 0 }
+    let skip = from > 0
+    let seen: u64 = 0
+    loop {
+        let limit = if to == std.u64.MAX { CHUNK } else if pos + 1 < to { std.num.min(CHUNK, to - 1 - pos) } else { 0 }
+        if limit == 0 { break }
+        let n = std.sys.Fs.read_at(fd, pos, limit, mut r.buf)?
+        if n == 0 { break }
+        pos += n
+        if !r.emit(mut skip, mut seen, on) { return }
+    }
+    if to == std.u64.MAX {
+        if !skip && r.buf.len() > 0 { let _ = on(r.buf) }
+        return
+    }
+    // The line that covers byte `to - 1` started before `to`: finish it, and no more.
+    if skip { return }
+    loop {
+        let old = r.buf.len()
+        let n = std.sys.Fs.read_at(fd, pos, 65_536, mut r.buf)?
+        pos += n
+        let nl = std.bytes.find_byte(r.buf, old, r.buf.len(), '\n')
+        if nl < r.buf.len() || n == 0 {
+            let end = if nl < r.buf.len() { nl + 1 } else { nl }
+            if end > 0 { let _ = on(r.buf.view_range(0, end)) }
+            return
+        }
+        if r.buf.len() > MAX_LINE {
+            r.long += 1
+            return
+        }
+    }
+}
+
+priv fn Reader.read_zst(mut r: Reader, fd: std.os.Fd, on: [u8] -> bool from { on }) needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.Error } {
+    r.zst.reset()
+    let pos: u64 = 0
+    let skip = false
+    let seen: u64 = 0
+    loop {
+        r.raw.clear()
+        let n = std.sys.Fs.read_at(fd, pos, 262_144, mut r.raw)?
+        if n == 0 { break }
+        pos += n
+        let used: u64 = 0
+        loop {
+            // A step is bounded, so a small input that expands to gigabytes stays in small memory.
+            let out = std.bytes.Bytes.into_vec(std.mem.take(mut r.buf))
+            let step = try r.zst.push_bounded(r.raw.view_range(used, n), CHUNK, mut out)
+            r.buf = std.bytes.Bytes.from_vec(move out)
+            let (ate, made) = step?
+            used += ate
+            if made > 0 && !r.emit(mut skip, mut seen, on) { return }
+            if ate == 0 && made == 0 { break }
+        }
+    }
+    let out = std.bytes.Bytes.into_vec(std.mem.take(mut r.buf))
+    let end = try r.zst.finish_reuse(mut out)
+    r.buf = std.bytes.Bytes.from_vec(move out)
+    if !r.emit(mut skip, mut seen, on) { return }
+    if !skip && r.buf.len() > 0 { let _ = on(r.buf) }
+    let _ = end?
+}
+
+pub fn zst_error(e: std.compress.zstd.Error) -> str {
+    match e {
+        .Truncated => "truncated Zstandard data",
+        .BadMagic => "not Zstandard data",
+        .ChecksumMismatch => "Zstandard checksum mismatch",
+        .WindowTooLarge => "Zstandard window over 128 MiB",
+        .UnsupportedDict | .DictMismatch => "Zstandard dictionary is not supported",
+        _ => "corrupt Zstandard data",
+    }
+}
+
+/// Which project a file belongs to: the first `cwd` in it, else its folder.
+pub fn Reader.project(mut r: Reader, f: LogFile) -> str needs { std.sys.Fs } {
+    let found = ""
+    let left: u64 = 8
+    // An unreadable file has no project here; the scan itself reports the error.
+    let done: Option<()> = try r.each_block(f, 0, std.u64.MAX) { block =>
+        found = first_cwd(block)
+        left -= 1
+        found.is_empty() && left > 0
+    }
+    let _ = done
+    if found.is_empty() { f.top.clone() } else { found }
+}
+
+/// The value of the first `"cwd"` key. Quotes inside JSON text are escaped, so a bare `"cwd"` is a
+/// key, or a value that is just this word: then no colon follows.
+priv fn first_cwd(block: [u8]) -> str {
+    let mark: [u8; 5] = b"\"cwd\""
+    let n = block.len()
+    let at = std.bytes.find(block, 0, n, mark)
+    while at < n {
+        let i = blanks(block, at + 5)
+        if i < n && block[i] == ':' {
+            i = blanks(block, i + 1)
+            if i < n && block[i] == '"' {
+                let text = std.bytes.Bytes.new()
+                unescape(block[i + 1..string_end(block, i + 1)], mut text)
+                if text.len() > 0 { return std.text.from_utf8_lossy(text) }
+            }
+        }
+        at = std.bytes.find(block, at + 5, n, mark)
+    }
+    ""
+}

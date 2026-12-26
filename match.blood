@@ -1,0 +1,225 @@
+/// Literal search. `Needle` answers two questions: which raw JSON lines can hold the text
+/// (`next_candidate`, conservative) and where the text is in a decoded string (`find_in`, exact).
+namespace ses
+
+/// Bit 0x20 is the only difference between the cases of an ASCII letter.
+const CASE_BIT: u8 = 32
+
+pub struct Needle {
+    /// The text to find: folded when `fold`.
+    text: Vec<u8>
+    fold: bool
+    /// The text holds non-ASCII characters, so folding has to decode characters.
+    wide: bool
+    /// The longest part of `text` that JSON always writes as is, or empty when there is none.
+    anchor: Vec<u8>
+    /// Characters of the text, to judge `\uXXXX` escapes. Characters above U+FFFF set `astral`.
+    chars: Vec<u32>
+    astral: bool
+}
+
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+pub fn lower(c: u8) -> u8 { if is_upper(c) { c | CASE_BIT } else { c } }
+
+/// ASCII letters fold among themselves. Other characters use simple case folding, except the few
+/// that fold to ASCII (Kelvin sign, long s): those stay as they are.
+priv fn fold_scalar(c: u32) -> u32 {
+    if c < 128 { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+    let f: u32 = std.text.fold_char(std.text.Char(c))
+    if f < 128 { c } else { f }
+}
+
+/// Scripts without letter case, so their UTF-8 bytes are the same in any folding.
+priv fn caseless(c: u32) -> bool {
+    (c >= 0x2e80 && c <= 0xa63f) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0x1f000 && c <= 0x3ffff)
+}
+
+/// JSON writers may escape these with a backslash, so they cannot be in the anchor.
+priv fn anchor_char(c: u32, fold: bool) -> bool {
+    if c < 32 || c == 34 || c == 92 || c == 47 { return false }
+    c < 128 || !fold || caseless(c)
+}
+
+pub fn Needle.new(query: str, fold: bool) -> Needle {
+    let text = std.bytes.Bytes.new()
+    let chars: Vec<u32> = []
+    let astral = false
+    let wide = false
+    let best: (u64, u64) = (0, 0)
+    let start: u64 = 0
+    for ch in query.chars() {
+        let raw: u32 = ch
+        let c: u32 = if fold { fold_scalar(raw) } else { raw }
+        let _ = text.push_scalar(c)
+        if c >= 128 { wide = true }
+        if c > 0xffff { astral = true }
+        chars.push(c)
+        if anchor_char(c, fold) {
+            if text.len() - start > best.1 - best.0 { best = (start, text.len()) }
+        } else {
+            start = text.len()
+        }
+    }
+    let anchor = text.view_range(best.0, best.1).to_vec()
+    Needle { text: std.bytes.Bytes.into_vec(move text), fold, wide, anchor, chars, astral }
+}
+
+/// `needle` (already lower case when `fold`) in `d[from..to]`, or `to`. With `fold`, ASCII letters
+/// match both cases. It compares the two rarest bytes of the needle 32 positions at a time.
+@overflow(wrap)
+pub fn find_fold(d: [u8], from: u64, to: u64, needle: [u8], fold: bool) -> u64 requires from <= to && to <= d.len {
+    if !fold { return std.bytes.find(d, from, to, needle) }
+    let m = needle.len()
+    if m == 0 { return from }
+    if to - from < m { return to }
+    let k1: u64 = 0
+    let k2: u64 = 0
+    if m >= 2 {
+        let p = std.bytes.find_pair_offsets(needle)
+        k1 = p.0
+        k2 = p.1
+    }
+    let b1 = needle[k1]
+    let b2 = needle[k2]
+    let c1: u8 = if is_lower(b1) { CASE_BIT } else { 0 }
+    let c2: u8 = if is_lower(b2) { CASE_BIT } else { 0 }
+    let v1 = std.simd.u8x32.splat(b1)
+    let v2 = std.simd.u8x32.splat(b2)
+    let o1 = std.simd.u8x32.splat(c1)
+    let o2 = std.simd.u8x32.splat(c2)
+    let last = to - m
+    let far = if k1 > k2 { k1 } else { k2 }
+    let i = from
+    while i + far + 32 <= to {
+        let x1 = (std.simd.u8x32.load(d, i + k1) | o1) == v1
+        let x2 = (std.simd.u8x32.load(d, i + k2) | o2) == v2
+        let mask: u32 = (x1 & x2).bitmask()
+        while mask != 0 {
+            let at = i + mask.trailing_zeros().to_u64()
+            if at > last { return to }
+            if same_fold(d, at, needle) { return at }
+            mask &= mask - 1
+        }
+        i += 32
+    }
+    while i <= last {
+        if (d[i + k1] | c1) == b1 && same_fold(d, i, needle) { return i }
+        i += 1
+    }
+    to
+}
+
+priv fn same_fold(d: [u8], at: u64, needle: [u8]) -> bool {
+    let w: [u8] = d[at..at + needle.len()]
+    for k in 0..needle.len() {
+        if lower(w[k]) != needle[k] { return false }
+    }
+    true
+}
+
+/// Where the text is in the decoded string `d`: `(start, end)` in bytes of `d`.
+pub fn Needle.find_in(n: Needle, d: [u8], mut scratch: std.bytes.Bytes) -> Option<(u64, u64)> {
+    let m = n.text.len()
+    if !(n.fold && n.wide) {
+        let at = find_fold(d, 0, d.len(), n.text, n.fold)
+        return if m > 0 && at < d.len() { .Some((at, at + m)) } else { .None }
+    }
+    scratch.clear()
+    let i: u64 = 0
+    while i < d.len() {
+        let (c, len) = decode_at(d, i)
+        let _ = scratch.push_scalar(fold_scalar(c))
+        i += len
+    }
+    let hit = std.bytes.find(scratch, 0, scratch.len(), n.text)
+    if m == 0 || hit >= scratch.len() { return .None }
+    // Folding can change the length of a character: walk again to map the offsets back.
+    let at: u64 = 0
+    let folded: u64 = 0
+    let start: u64 = 0
+    while at < d.len() && folded < hit + m {
+        if folded == hit { start = at }
+        let (c, len) = decode_at(d, at)
+        folded += scalar_len(fold_scalar(c))
+        at += len
+    }
+    .Some((start, at))
+}
+
+pub fn scalar_len(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+/// One UTF-8 character of `d` at `i` and its length. A bad byte reads as U+FFFD, length 1.
+pub fn decode_at(d: [u8], i: u64) -> (u32, u64) {
+    let b: u32 = d[i].to_u32()
+    if b < 0x80 { return (b, 1) }
+    let bad: (u32, u64) = (0xfffd, 1)
+    let len: u64 = if b >= 0xf0 && b < 0xf5 { 4 } else if b >= 0xe0 && b < 0xf0 { 3 } else if b >= 0xc2 && b < 0xe0 { 2 } else { return bad }
+    if i + len > d.len() { return bad }
+    let c: u32 = if len == 4 { b & 7 } else if len == 3 { b & 15 } else { b & 31 }
+    for k in 1..len {
+        let x: u32 = d[i + k].to_u32()
+        if x & 0xc0 != 0x80 { return bad }
+        c = (c << 6) | (x & 63)
+    }
+    if c > 0x10ffff || (c >= 0xd800 && c < 0xe000) || scalar_len(c) != len { return bad }
+    (c, len)
+}
+
+pub fn hex_val(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    let l = c | CASE_BIT
+    if l >= 'a' && l <= 'f' { return .Some((l - 'a').to_u32() + 10) }
+    .None
+}
+
+/// Four hex digits at `d[at..]`.
+pub fn hex4(d: [u8], at: u64) -> Option<u32> {
+    if at + 4 > d.len() { return .None }
+    let v: u32 = 0
+    for k in 0u64..4 {
+        let .Some(h) = hex_val(d[at + k]) else { return .None }
+        v = (v << 4) | h
+    }
+    .Some(v)
+}
+
+/// Whether the `\uXXXX` at `at` can be a character of the text.
+priv fn Needle.escape_fits(n: Needle, d: [u8], at: u64) -> bool {
+    let .Some(v) = hex4(d, at + 2) else { return false }
+    if v >= 0xd800 && v < 0xe000 { return n.astral || n.chars.contains(0xfffd) }
+    n.chars.contains(if n.fold { fold_scalar(v) } else { v })
+}
+
+/// Walks raw lines that can hold the text. `anchor_at` and `escape_at` are the next places found.
+@derive(Copy)
+pub struct Probe {
+    anchor_at: u64 = 0
+    escape_at: u64 = 0
+    primed: bool = false
+}
+
+/// The first offset at or after `from` whose line must be parsed, or `d.len()`. Without an anchor
+/// every line is a candidate. An escape such as `\u0061` can hide any character, so escapes of
+/// characters of the text count too, also behind a second backslash (JSON inside JSON).
+pub fn Needle.next_candidate(n: Needle, d: [u8], from: u64, mut p: Probe) -> u64 {
+    let end = d.len()
+    if n.anchor.is_empty() { return from }
+    if !p.primed || p.anchor_at < from { p.anchor_at = find_fold(d, from, end, n.anchor, n.fold) }
+    if !p.primed || p.escape_at < from {
+        let at = from
+        let mark: [u8; 2] = b"\\u"
+        loop {
+            at = std.bytes.find(d, at, end, mark)
+            if at >= end || n.escape_fits(d, at) { break }
+            at += 2
+        }
+        p.escape_at = at
+    }
+    p.primed = true
+    std.num.min(p.anchor_at, p.escape_at)
+}

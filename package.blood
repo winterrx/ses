@@ -1,0 +1,7 @@
+Package {
+    name: "ses"
+    version: "0.1.0"
+    entry: "ses.main"
+    toolchain: "0.0.23"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Random, .Scheduler]
+}
