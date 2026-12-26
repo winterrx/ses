@@ -1,8 +1,33 @@
 # ses: results (2026-12-25)
 
-The tables below are for commit 1f9834c. This section is for the changes after its review.
+The tables further below are for commit 1f9834c, and the next section for aa1a2ba.
 
-## After the review of 1f9834c
+## Optimization round (aa1a2ba to e61cc56)
+All rows with ranges, CPU time and machines: [bench/opt.json](bench/opt.json), made by `bench/opt.py`.
+
+**A correction first.** All versions up to aa1a2ba left out logs behind folder links, without a message. On the desktop, one Claude folder and 114 Codex day folders are junctions to another drive: 2,152 of about 4,100 files, with all 1,863 `.zst` files. So the "all logs" times for the desktop further below covered fewer files than they say. Now links are followed.
+
+Real desktop logs, 9 warm runs in random order, median (range) in ms:
+| Task | Threads | aa1a2ba | Only links fixed | Now |
+|---|---:|---:|---:|---:|
+| Common word, newest 20 | 4 | 606 (480-915) | 666 (501-1,038) | **232** (194-673) |
+| No match, `--since 1d` | 4 | 505 (401-676) | 576 (489-746) | **351** (313-424) |
+| `usage --since 1d` | 4 | 643 (590-914) | 695 (573-938) | **398** (347-500) |
+| Common word, newest 20 | 2 | 804 (652-1,050) | 915 (725-1,252) | **325** (252-498) |
+| No match, `--since 1d` | 2 | 879 (684-1,290) | 944 (696-1,391) | **564** (417-740) |
+| `usage --since 1d` | 2 | 996 (800-1,348) | 1,133 (788-1,486) | **595** (503-840) |
+
+Synthetic corpus, 4 threads, 21 runs: `usage` 267 to 245 ms, common word with all matches 318 to 301 ms (CPU 756 to 672 ms). Rare text, no match and the newest 20 did not change. A first set with 11 runs showed no match 9% slower; 40 runs showed that this was noise.
+Peak memory: `usage` 115 to 85 MB, all matches 26 to 22 MB, newest 20 20 to 18 MB.
+
+What helped: the change time as a second limit (most of it), parallel listing of folders, one read of each usage object, copying printable text in one piece, a bit table in the secret scanner.
+What did not help, and is not in: smaller reads (128 to 512 KiB), one pass over the folders of both agents, one-shot Zstandard decoding (12% faster alone, but only for small files that state their size). Zstandard decoding in the standard library is now more than half of the CPU time of a full search.
+
+Check of the limit on all real logs: `--since 2d` with and without `--exhaustive` gave the same 2,073 and 49 records, the same newest 20 and the same usage of complete days (1.2 s against 39.5 s).
+Tests: 40 weird seeds and the large-file corpus with 0 differences, 24 regression tests, 14 Blood tests, 180 Zstandard files (157 equal, 23 refused for their window) and 628 damaged ones, redaction table 0 of 1,144 wrong.
+
+## After the review of 1f9834c: aa1a2ba
+
 CPU time of the newest-20 search, 1 thread, 60 mixed runs, EPYC 9355P sandbox (`tools/redact_cost.py`), median (lowest):
 
 | Text | 1f9834c | Now | Now, `--no-redact` |

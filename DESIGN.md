@@ -5,6 +5,7 @@
 
 ## Input
 - Claude: `~/.claude/projects/**/*.jsonl` (`CLAUDE_CONFIG_DIR`). Codex: `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst` (`CODEX_HOME`). If both forms of a Codex log exist, the plain one is read.
+- Links to folders and files (also Windows junctions) are followed, each target once; a file that is reached twice counts once. A link without a target is an error with exit 2, not a silent gap.
 - Limits: a line over 64 MiB is skipped and reported (the longest of ours is 35 MB); a Zstandard window over 8 MiB is refused (Codex uses 2 MiB). Output of the decoder is taken in 1 MiB steps, so a decompression bomb does not use memory.
 
 ## Memory target
@@ -24,7 +25,8 @@ Case: ASCII letters fold among themselves, other letters use simple Unicode fold
 1. Find the longest part of the text that JSON always writes as is (no quote, backslash, slash, control character or cased non-ASCII letter) with SIMD in the raw bytes.
 2. Also take each line with a `\uXXXX` escape of a character of the text, also behind a second backslash. So `n\u0065edle` is found. Escaped ASCII letters, digits and backslashes always count, since they can be a part of another escape.
 3. Parse only these lines, decode the strings, and search them exactly.
-4. Files go newest first. When the list is full, a file that cannot hold a newer record is skipped. The file time is not a safe limit for Codex: it is the start of the last turn. Measured over all desktop logs: Codex (2,059 files) half are over 5 minutes older than their last record, 23 over 6 hours, the largest 35 hours; Claude (2,046 files) at most 149 seconds. The margins are 7 days and 24 hours. `--since` uses them too. A note says how many files were skipped, and `--exhaustive` turns this off.
+4. Files go newest first. When the list is full, a file that cannot hold a newer record is skipped. The file time is not a safe limit for Codex: it is the start of the last turn. Measured over all desktop logs: Codex (2,059 files) half are over 5 minutes older than their last record, 23 over 6 hours, the largest 35 hours; Claude (2,046 files) at most 149 seconds. The margins are 7 days and 24 hours.
+   The system also keeps a *change time* for each file (`ctime`, NTFS `ChangeTime`). It moves at each write and at each setting of the file time, and usual programs cannot set it, so a record was written before it. Over 2,058 Codex and 1,578 Claude files no record was newer than it by more than 1 ms, also with a writer that keeps the file open and resets the file time. So a file is also skipped when its change time plus 1 hour (for clocks of other machines) is too old. It is used only when it is not older than the file time: where a system has none, the library gives the creation time, which proves nothing. `--since` uses them too. A note says how many files were skipped, and `--exhaustive` turns this off.
 5. Plain files over 32 MiB are split between threads.
 
 ## How usage counts once

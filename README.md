@@ -31,7 +31,7 @@ Needs Python 3 and `zstd`; `bench.sh` also needs Linux, `rg`, `hyperfine` and `c
 
 ## Limits
 - On x86-64 it needs an x86-64-v3 CPU (AVX2). The reviewer built and tested it on macOS arm64 at commit 6ef8098; later commits were not run there.
-- To skip old files it trusts the file time with a margin (7 days Codex, 24 h Claude). It prints a note when it skipped files; `--exhaustive` reads all.
+- To skip old files it trusts the file time with a margin (7 days Codex, 24 h Claude). A second limit is the change time that the system keeps. It prints a note when it skipped files; `--exhaustive` reads all.
 - A line over 64 MiB is skipped, and a Zstandard window over 8 MiB is refused (`zstd` levels 20 to 22 or `--long`), both with a message. Codex uses 2 MiB.
 - Control characters and colour codes are removed from all output, also from `--json`.
 - A forked or resumed session repeats messages of its parent, so `search` can show the same text for both.
