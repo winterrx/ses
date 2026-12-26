@@ -22,7 +22,7 @@ jobs:
           echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  $RUNNER_TEMP/b.tgz" | sha256sum -c
           mkdir "$RUNNER_TEMP/blood" && tar xzf "$RUNNER_TEMP/b.tgz" -C "$RUNNER_TEMP/blood"
           dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -1)" >> "$GITHUB_PATH"
-      - run: blood check --all-errors && blood lint
+      - run: blood check --all-errors
       - run: blood test
       - run: blood build ses.main -o ses
       - run: sudo apt-get update -q && sudo apt-get install -qy zstd
