@@ -49,7 +49,10 @@ pub fn LogFile.session(f: LogFile) -> str {
 
 pub struct Roots { claude: str, codex: str, agent: Option<Agent> = .None }
 
-priv fn collect(root: str, agent: Agent, mut out: Vec<LogFile>, mut errors: Vec<str>) needs { std.sys.Fs } {
+/// Lists the logs under `root`. Links to folders are followed (old logs are often moved to another
+/// drive, with a link in their place), each target once, so a loop ends. `linked` is set by a link.
+priv fn collect(root: str, agent: Agent, mut out: Vec<LogFile>, mut errors: Vec<str>, mut linked: bool) needs { std.sys.Fs } {
+    let followed: Set<str> = Set.new()
     let stack: Vec<(str, str)> = [(root.clone(), "")]
     while (try stack.pop()).ok() is .Some(item) {
         let (dir, top) = item
@@ -65,11 +68,26 @@ priv fn collect(root: str, agent: Agent, mut out: Vec<LogFile>, mut errors: Vec<
         }
         for e in entries {
             let path = std.path.join(dir, e.name)
-            if e.kind == .Dir {
+            let kind = e.kind
+            if kind != .Dir && kind != .File {
+                linked = true
+                // The target must be there: a link to a drive that is away would hide logs without a word.
+                kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind } catch {
+                    std.sys.IoError { .. } => {
+                        errors.push("cannot follow the link $path")
+                        continue
+                    }
+                }
+                if kind == .Dir {
+                    let target = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+                    if !followed.insert(target) { continue }
+                }
+            }
+            if kind == .Dir {
                 stack.push((path, if top.is_empty() { e.name.clone() } else { top.clone() }))
                 continue
             }
-            if e.kind != .File { continue }
+            if kind != .File { continue }
             let zst = agent == .Codex && e.name.ends_with(".jsonl.zst")
             if !zst && !e.name.ends_with(".jsonl") { continue }
             let cut: u64 = if zst { 10 } else { 6 }
@@ -84,21 +102,42 @@ priv fn collect(root: str, agent: Agent, mut out: Vec<LogFile>, mut errors: Vec<
 /// All log files, newest first. A missing root has no files; both missing is for the caller to report.
 pub fn discover(roots: Roots, threads: u64, mut errors: Vec<str>) -> Vec<LogFile> needs { std.sys.Fs, std.tasks.Tasks } {
     let files: Vec<LogFile> = []
-    if roots.agent != .Some(Agent.Codex) { collect(roots.claude, .Claude, mut files, mut errors) }
-    if roots.agent != .Some(Agent.Claude) { collect(roots.codex, .Codex, mut files, mut errors) }
+    let linked = false
+    if roots.agent != .Some(Agent.Codex) { collect(roots.claude, .Claude, mut files, mut errors, mut linked) }
+    if roots.agent != .Some(Agent.Claude) { collect(roots.codex, .Codex, mut files, mut errors, mut linked) }
     if files.is_empty() { return files }
     let stats = std.tasks.for_n_bounded(files.len(), threads) { i =>
         try {
-            let s = std.sys.Fs.stat(files[i].path)?
-            (s.len, s.modified.ns / 1_000_000)
-        } catch { std.sys.IoError { .. } => (0u64, 0i64) }
+            let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(files[i].path))?
+            (s.len, s.modified.ns / 1_000_000, s.dev, s.inode, s.inode_hi)
+        } catch { std.sys.IoError { .. } => (0u64, 0i64, 0u64, 0u64, 0u64) }
     }
     for i in 0..files.len() {
         files[i].size = stats[i].0
         files[i].mtime_ms = stats[i].1
     }
+    if linked { files = without_doubles(move files, stats) }
     files.sort_by { a, b => b.mtime_ms.cmp(a.mtime_ms).then(a.path.cmp(b.path)) }
     files
+}
+
+/// Keeps one entry for each file, when links lead to it in more than one way: the first path by name.
+priv fn without_doubles(move files: Vec<LogFile>, stats: Vec<(u64, i64, u64, u64, u64)>) -> Vec<LogFile> {
+    let order: Vec<u64> = [i for i in 0..files.len()]
+    order.sort_by { a, b => files[a].path.cmp(files[b].path) }
+    let seen: Set<(u64, u64, u64)> = Set.new()
+    let keep: Vec<bool> = Vec.filled(files.len(), true)
+    for i in order {
+        let id = (stats[i].2, stats[i].3, stats[i].4)
+        if id.1 != 0 || id.2 != 0 { keep[i] = seen.insert(id) }
+    }
+    let out: Vec<LogFile> = []
+    let i: u64 = 0
+    for f in move files {
+        if keep[i] { out.push(move f) }
+        i += 1
+    }
+    out
 }
 
 @derive(Copy)

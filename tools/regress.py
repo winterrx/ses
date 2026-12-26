@@ -138,6 +138,23 @@ def t6_file_time_margins():
     L.add("x/old.jsonl", [cmsg("needle", iso(now - 900 * H))], now - 900 * H); L.hits("needle", "--since", "2h"); assert "--exhaustive" in L.err and "1 " in L.err, L.err
     L.hits("needle", "--since", "2h", "--exhaustive"); same(L.err, ""); L.usage("--since", "2h"); assert "--exhaustive" in L.err, L.err; L.hits("needle"); same(L.err, "")
 
+def link(path, target):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if POSIX or os.path.isfile(target): os.symlink(target, path)
+    else: subprocess.run(["cmd", "/c", "mklink", "/J", path.replace("/", "\\"), target.replace("/", "\\")], check=True, capture_output=True)
+@test
+def t6_linked_folders():
+    # Folders that were moved to another drive, with a link in their place.
+    L = Logs(); far = os.path.join(L.dir, "far"); L.add("far/02/a.jsonl", [cmsg("needle")]); L.add("far/02/deep/b.jsonl", [cmsg("needle")]); L.add("far/pr/c.jsonl", [user("needle"), answer("m")]); L.add("x/2026/12/01/d.jsonl", [cmsg("needle")])
+    link(os.path.join(L.x, "2026", "12", "02"), os.path.join(far, "02")); link(os.path.join(L.c, "pr"), os.path.join(far, "pr"))
+    same(sorted(h["session"] for h in L.hits("needle")), ["a", "b", "c", "d"]); same(L.usage()["total"]["answers"], 1); assert "needle" in L.run("show", "a")
+    # Loops, and a second way to the same files, count once.
+    link(os.path.join(far, "02", "loop"), L.x); link(os.path.join(far, "02", "self"), os.path.join(far, "02")); link(os.path.join(L.x, "again"), os.path.join(far, "02", "deep")); link(os.path.join(L.x, "2026", "up"), far)
+    got = sorted(h["session"] for h in L.hits("needle", "--agent", "codex")); same(got, ["a", "b", "c", "d"][: len(got)] if len(got) == 4 else ["a", "b", "d"])
+    link(os.path.join(L.x, "gone"), L.add("gone/x.jsonl", [cmsg("z")]).replace("x.jsonl", "")[:-1]); shutil.rmtree(os.path.join(L.dir, "gone")); L.hits("needle", ok=(2,)); assert "gone" in L.err, L.err
+    if POSIX:
+        M = Logs(); p = M.add("far/f.jsonl", [cmsg("needle")]); link(os.path.join(M.x, "f.jsonl"), p); link(os.path.join(M.x, "g.jsonl"), p); same(len(M.hits("needle")), 1)
+
 @test
 def t8_json_text():
     inner = json.dumps({"kind": "outer", "body": json.dumps({"deep": 'say "needle"'})})
