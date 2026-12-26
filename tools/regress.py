@@ -156,6 +156,18 @@ def t6_linked_folders():
         M = Logs(); p = M.add("far/f.jsonl", [cmsg("needle")]); link(os.path.join(M.x, "f.jsonl"), p); link(os.path.join(M.x, "g.jsonl"), p); same(len(M.hits("needle")), 1)
 
 @test
+def t6_change_time():
+    # A writer that keeps the file open and sets its file time back 6 days after each write, as Codex does.
+    iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"); L = Logs(); p = L.add("x/a.jsonl", [cmsg("older", iso(time.time()))]); now = time.time()
+    with open(p, "ab", buffering=0) as f:
+        for i in range(3):
+            f.write((json.dumps(cmsg("needle", iso(time.time()))) + "\n").encode()); os.utime(p, (now - 144 * 3600,) * 2); same((i, len(L.hits("needle", "--since", "5m"))), (i, i + 1))
+        os.utime(p, (now - 30 * 24 * 3600,) * 2); same(len(L.hits("needle", "--since", "5m", "--exhaustive")), 3)
+    # Records of the future (a clock that was wrong) and the newest-N order do not depend on file times.
+    for i in range(40): L.add("x/b%02d.jsonl" % i, [cmsg("pin %d" % i, iso(now - 60 * (i * 7 % 40)))], now - 3600 * (i % 100))
+    same([h["time"] for h in L.hits("pin", "--limit", "5")], [iso(now - 60 * k) for k in range(5)])
+
+@test
 def t8_json_text():
     inner = json.dumps({"kind": "outer", "body": json.dumps({"deep": 'say "needle"'})})
     L = Logs(); L.add("c/p/a.jsonl", [user(inner), {"type": "user", "timestamp": T % 1, "message": {"content": [{"type": "tool_result", "content": inner}]}}])

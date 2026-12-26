@@ -15,6 +15,8 @@ const PART: u64 = 33_554_432
 /// files, and 24 hours is the margin.
 const CODEX_LAG_MS: i64 = 604_800_000
 const CLAUDE_LAG_MS: i64 = 86_400_000
+/// For clocks of other machines, when logs are copied. On one machine the largest difference was 1 ms.
+const CLOCK_MS: i64 = 3_600_000
 
 @derive(Copy, Eq)
 pub enum Agent { Claude, Codex }
@@ -31,14 +33,25 @@ pub struct LogFile {
     zst: bool
     size: u64 = 0
     mtime_ms: i64 = 0
+    /// When the system last saw a change to the file, or 0 when it does not say.
+    changed_ms: i64 = 0
 }
 
 /// Bounds memory: workers share one permit to hold a long line.
 pub fn new_gate() -> std.sync.Semaphore { std.sync.Semaphore.new(1) }
 
-/// No record in the file should be newer than this.
+/// No record in the file should be newer than this. Programs can set the file time (Codex does), so it
+/// needs a large margin. The change time is set by the system at each write, and at each setting of the
+/// file time: a record was written before it.
 pub fn LogFile.newest_ms(f: LogFile) -> i64 {
-    f.mtime_ms + if f.agent == .Codex { CODEX_LAG_MS } else { CLAUDE_LAG_MS }
+    let by_file_time = f.mtime_ms + if f.agent == .Codex { CODEX_LAG_MS } else { CLAUDE_LAG_MS }
+    if f.changed_ms == 0 { by_file_time } else { std.num.min(by_file_time, f.changed_ms + CLOCK_MS) }
+}
+
+/// The change time of a file, or 0 when it proves nothing. Where a system has none, the library gives
+/// the creation time, which can be before the last write. It is then also before the file time.
+priv fn change_ms(s: std.sys.Stat) -> i64 {
+    if s.changed.ns >= s.modified.ns { s.changed.ns / 1_000_000 } else { 0 }
 }
 
 /// The id to give to `ses show`: Codex names end in a UUID, Claude names are the id.
@@ -108,13 +121,13 @@ pub fn discover(roots: Roots, threads: u64, mut errors: Vec<str>) -> Vec<LogFile
     if files.is_empty() { return files }
     let stats = std.tasks.for_n_bounded(files.len(), threads) { i =>
         try {
-            let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(files[i].path))?
-            (s.len, s.modified.ns / 1_000_000, s.dev, s.inode, s.inode_hi)
-        } catch { std.sys.IoError { .. } => (0u64, 0i64, 0u64, 0u64, 0u64) }
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(files[i].path))?
+        } catch { std.sys.IoError { .. } => std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }
     }
     for i in 0..files.len() {
-        files[i].size = stats[i].0
-        files[i].mtime_ms = stats[i].1
+        files[i].size = stats[i].len
+        files[i].mtime_ms = stats[i].modified.ns / 1_000_000
+        files[i].changed_ms = change_ms(stats[i])
     }
     if linked { files = without_doubles(move files, stats) }
     files.sort_by { a, b => b.mtime_ms.cmp(a.mtime_ms).then(a.path.cmp(b.path)) }
@@ -122,13 +135,13 @@ pub fn discover(roots: Roots, threads: u64, mut errors: Vec<str>) -> Vec<LogFile
 }
 
 /// Keeps one entry for each file, when links lead to it in more than one way: the first path by name.
-priv fn without_doubles(move files: Vec<LogFile>, stats: Vec<(u64, i64, u64, u64, u64)>) -> Vec<LogFile> {
+priv fn without_doubles(move files: Vec<LogFile>, stats: Vec<std.sys.Stat>) -> Vec<LogFile> {
     let order: Vec<u64> = [i for i in 0..files.len()]
     order.sort_by { a, b => files[a].path.cmp(files[b].path) }
     let seen: Set<(u64, u64, u64)> = Set.new()
     let keep: Vec<bool> = Vec.filled(files.len(), true)
     for i in order {
-        let id = (stats[i].2, stats[i].3, stats[i].4)
+        let id = (stats[i].dev, stats[i].inode, stats[i].inode_hi)
         if id.1 != 0 || id.2 != 0 { keep[i] = seen.insert(id) }
     }
     let out: Vec<LogFile> = []
