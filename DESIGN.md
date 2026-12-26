@@ -43,5 +43,5 @@ Case: ASCII letters fold among themselves, other letters use simple Unicode fold
 - Then secrets are replaced (`secrets.blood`). For `search`, up to 16 KB around the match is examined, so a secret that the snippet cuts is still found.
 
 ## How correctness is decided
-`tools/regress.py` has one test or more for each finding of the review of 6ef8098. `tools/oracle.py` is a second, simple Python implementation of these rules. `tools/diff.py` compares every hit, every `show` text and every usage row. `tools/zstd_test.py` compares with the `zstd` command.
+`tools/regress.py` has one test or more for each finding of the review of 9c4a8eb. `tools/oracle.py` is a second, simple Python implementation of these rules. `tools/diff.py` compares every hit, every `show` text and every usage row. `tools/zstd_test.py` compares with the `zstd` command.
 Map keys from logs use `std.SecureMap`.

@@ -1,0 +1,49 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD_URL: https://github.com/anomalyco/blood/releases/download/v0.0.23
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.23
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/b.tgz" "$BLOOD_URL/blood-0.0.23-linux-x86_64.tar.gz"
+          echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  $RUNNER_TEMP/b.tgz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/blood" && tar xzf "$RUNNER_TEMP/b.tgz" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -type f -name blood -perm -u+x | head -1)" >> "$GITHUB_PATH"
+      - run: blood check --all-errors && blood lint
+      - run: blood test
+      - run: blood build ses.main -o ses
+      - run: sudo apt-get update -q && sudo apt-get install -qy zstd
+      - name: Compare with the Python oracle
+        run: |
+          for s in 1 2 3; do python3 tools/gen.py out/w$s --mb 2 --seed $s --weird && python3 tools/diff.py ./ses out/w$s; done
+      - run: python3 tools/regress.py ./ses
+      - run: python3 tools/zstd_test.py ./ses out/z1 1 45
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.23
+        shell: pwsh
+        run: |
+          $z = "$env:RUNNER_TEMP\b.zip"
+          curl.exe -fsSLo $z "$env:BLOOD_URL/blood-0.0.23-windows-x86_64.zip"
+          if ((Get-FileHash $z -Algorithm SHA256).Hash -ne "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc") { throw "checksum" }
+          Expand-Archive $z "$env:RUNNER_TEMP\blood"
+          (Get-ChildItem "$env:RUNNER_TEMP\blood" -Recurse -Filter blood.exe | Select-Object -First 1).DirectoryName >> $env:GITHUB_PATH
+      - run: blood test
+      - run: blood build ses.main -o ses.exe
+      - run: python tools/regress.py ./ses.exe

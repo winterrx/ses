@@ -1,4 +1,4 @@
-"""Regression tests for the review of 6ef8098: regress.py SES [NAME...]. Small synthetic logs, fake secrets only."""
+"""Regression tests for the review of 9c4a8eb: regress.py SES [NAME...]. Small synthetic logs, fake secrets only."""
 import datetime, json, os, re, shutil, subprocess, sys, tempfile, time
 SES = os.path.abspath(sys.argv[1]); POSIX = os.name == "posix"; TESTS = []
 def test(f): TESTS.append(f); return f
@@ -258,7 +258,10 @@ def t12_redaction_is_linear():
     L = Logs(); n = len(K.SLOW)
     for i, p in enumerate(K.SLOW): L.add("c/p/q%03d.jsonl" % i, [user((p * (1_000_000 // len(p) + 1))[:1_000_000])])
     def took(i, *a):
-        t = time.perf_counter(); L.run("show", "q%03d" % i, "--max-bytes", "0", "--agent", "claude", *a); return time.perf_counter() - t
+        t = spent(); L.run("show", "q%03d" % i, "--max-bytes", "0", "--agent", "claude", *a); return spent() - t
+    def spent():  # CPU time where the system gives it, so that a busy machine does not fail the test
+        if not POSIX: return time.perf_counter()
+        import resource; u = resource.getrusage(resource.RUSAGE_CHILDREN); return u.ru_utime + u.ru_stime
     slow = []
     for i, p in enumerate(K.SLOW):
         t = took(i) - took(i, "--no-redact")
