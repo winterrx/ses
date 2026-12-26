@@ -235,3 +235,10 @@ test "secrets survives any cut of a text" {
         }
     }
 }
+
+test "the bits of a run are letters, digits, _ and -" {
+    for c in 0u32..256 {
+        let b = c.to_u8()
+        assert is_run(b) == (is_alnum(b) || b == '_' || b == '-')
+    }
+}

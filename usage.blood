@@ -51,9 +51,9 @@ priv fn absorb(mut kept: Entry, copy: Entry) {
 priv struct FileState {
     model: str = ""
     /// The total of the last `token_count`: Codex repeats it without a new answer.
-    last_total: str = ""
+    last_total: Option<Counts> = .None
     /// The counts of each `token_usage_record` whose `token_count` did not come yet.
-    pending: Vec<str> = []
+    pending: Vec<Counts> = []
     /// The first `session_meta` names the session; a fork can hold those of its parents after it.
     id: str = ""
     /// The session that this one was forked from.
@@ -79,18 +79,43 @@ priv fn push_entry(mut g: Gathered, move e: Entry) {
     g.entries.push(move e)
 }
 
-priv fn number(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
-    if c.opt_field(key)? is .Some(v) && v.kind()? is .Number { return try { v.as_u64()? } catch { std.json.Bad { .. } => 0 } }
-    0
+/// The numbers of one usage object.
+@derive(Copy, Eq)
+priv struct Counts { input: u64 = 0, read: u64 = 0, write: u64 = 0, output: u64 = 0, reasoning: u64 = 0, total: u64 = 0 }
+
+/// Names in the order of `Counts`.
+const CLAUDE_NAMES: [str; 6] = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens", "", ""]
+const CODEX_NAMES: [str; 6] = ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"]
+
+/// Reads a usage object once. What is not there, or not a whole number, is 0; the first of two equal
+/// names counts.
+priv fn counts_of(u: std.json.Cursor, names: [str; 6]) -> Counts fails { std.json.Bad } {
+    let v: [u64; 6] = [0; 6]
+    let seen: u64 = 0
+    let c = u
+    while c.next_field()? is .Some(f) {
+        for k in 0u64..6 {
+            if (seen >> k) & 1 == 1 || names[k].is_empty() || !is_word(f.key_raw, names[k]) { continue }
+            seen |= 1u64 << k
+            if f.value.kind()? is .Number { v[k] = try { f.value.as_u64()? } catch { std.json.Bad { .. } => 0 } }
+            break
+        }
+    }
+    Counts { input: v[0], read: v[1], write: v[2], output: v[3], reasoning: v[4], total: v[5] }
 }
 
 /// Codex counts cached tokens inside `input_tokens`; Claude does not. This is the Claude form.
-priv fn codex_tokens(u: std.json.Cursor) -> Tokens fails { std.json.Bad } {
-    let input = number(u, "input_tokens")?
-    let read = std.num.min(number(u, "cached_input_tokens")?, input)
-    let write = std.num.min(number(u, "cache_write_input_tokens")?, input - read)
-    Tokens { input: input - read - write, cache_write: write, cache_read: read, output: number(u, "output_tokens")? }
+priv fn codex_tokens(c: Counts) -> Tokens {
+    let read = std.num.min(c.read, c.input)
+    let write = std.num.min(c.write, c.input - read)
+    Tokens { input: c.input - read - write, cache_write: write, cache_read: read, output: c.output }
 }
+
+/// What a record and its `token_count` have in common.
+priv fn same_answer(a: Counts, b: Counts) -> bool { a.input == b.input && a.read == b.read && a.output == b.output }
+
+/// What tells two events apart. The count of cache writes came later, so it is left out.
+priv fn event_key(c: Counts) -> str { "${c.input}/${c.read}/${c.output}/${c.reasoning}/${c.total}" }
 
 priv fn claude_line(line: [u8], file: u64, part_from: u64, mut st: FileState, mut g: Gathered) fails { std.json.Bad } {
     let pos: u64 = 0
@@ -115,12 +140,8 @@ priv fn claude_line(line: [u8], file: u64, part_from: u64, mut st: FileState, mu
     if kind.is_empty() || at.text || !(m.kind()? is .Object) { return }
     let .Some(u) = m.opt_field("usage")? else { return }
     if !(u.kind()? is .Object) { return }
-    let tokens = Tokens {
-        input: number(u, "input_tokens")?,
-        cache_write: number(u, "cache_creation_input_tokens")?,
-        cache_read: number(u, "cache_read_input_tokens")?,
-        output: number(u, "output_tokens")?,
-    }
+    let n = counts_of(u, CLAUDE_NAMES)?
+    let tokens = Tokens { input: n.input, cache_write: n.write, cache_read: n.read, output: n.output }
     let id = m.opt_str_raw("id")? ?? b""
     let key = text_of(if id.is_empty() { uuid } else { id })
     if key.is_empty() {
@@ -163,21 +184,22 @@ priv fn codex_line(line: [u8], file: u64, mut st: FileState, mut g: Gathered) fa
         let .Some(u) = p.opt_field("usage")? else { return }
         let id = p.opt_str_raw("response_id")? ?? b""
         if id.is_empty() { return }
-        st.pending.push(answer_key(u)?)
+        let n = counts_of(u, CODEX_NAMES)?
+        st.pending.push(n)
         // An answer that was cut off can miss its event: do not keep many.
         if st.pending.len() > 64 { let _ = try st.pending.remove(0) }
         let model = if p.opt_str_raw("model")? is .Some(m) { text_of(m) } else { st.model.clone() }
-        push_entry(mut g, Entry { key: text_of(id), ms: parse_ms(time), model, file, tokens: codex_tokens(u)? })
+        push_entry(mut g, Entry { key: text_of(id), ms: parse_ms(time), model, file, tokens: codex_tokens(n) })
     } else if is_word(p.opt_str_raw("type")? ?? b"", "token_count") {
         let .Some(info) = p.opt_field("info")? else { return }
         if !(info.kind()? is .Object) { return }
         let .Some(all) = info.opt_field("total_token_usage")? else { return }
         let .Some(last) = info.opt_field("last_token_usage")? else { return }
-        let total = usage_key(all)?
-        if total == st.last_total { return }
-        st.last_total = total.clone()
-        let same = answer_key(last)?
-        if st.pending.find_index({ k => k == same }) is .Some(i) {
+        let total = Counts { write: 0, ..counts_of(all, CODEX_NAMES)? }
+        if st.last_total is .Some(t) && t == total { return }
+        st.last_total = .Some(total)
+        let n = counts_of(last, CODEX_NAMES)?
+        if st.pending.find_index({ k => same_answer(k, n) }) is .Some(i) {
             // One of the records before this event is the same answer.
             let _ = try st.pending.remove(i)
             return
@@ -185,19 +207,10 @@ priv fn codex_line(line: [u8], file: u64, mut st: FileState, mut g: Gathered) fa
         // Old logs have no answer id. A forked session copies the events of its parent with new
         // times, but the running total with the last count stays the same: that is the
         // id, within one family of sessions (`usage` adds the family).
-        let key = "$total:${usage_key(last)?}"
+        let key = "${event_key(total)}:${event_key(n)}"
         let model = st.model.clone()
-        push_entry(mut g, Entry { key, counted: true, ms: parse_ms(time), model, file, tokens: codex_tokens(last)? })
+        push_entry(mut g, Entry { key, counted: true, ms: parse_ms(time), model, file, tokens: codex_tokens(n) })
     }
-}
-
-priv fn usage_key(u: std.json.Cursor) -> str fails { std.json.Bad } {
-    "${number(u, "input_tokens")?}/${number(u, "cached_input_tokens")?}/${number(u, "output_tokens")?}/${number(u, "reasoning_output_tokens")?}/${number(u, "total_tokens")?}"
-}
-
-/// What a record and its `token_count` have in common.
-priv fn answer_key(u: std.json.Cursor) -> str fails { std.json.Bad } {
-    "${number(u, "input_tokens")?}/${number(u, "cached_input_tokens")?}/${number(u, "output_tokens")?}"
 }
 
 /// The first session of a family of forks. A parent that is not here is the first one known.

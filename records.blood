@@ -194,9 +194,7 @@ pub fn text_of(raw: [u8]) -> str {
 priv fn has_escape(raw: [u8]) -> bool { std.bytes.find_byte(raw, 0, raw.len(), '\\') < raw.len() }
 
 /// Whether a raw JSON string is `word`, however it is written.
-pub fn is_word(raw: [u8], word: str) -> bool {
-    if has_escape(raw) { text_of(raw) == word } else { raw.eq(word) }
-}
+pub fn is_word(raw: [u8], word: str) -> bool { raw.eq(word) || (raw.len() > word.len() && has_escape(raw) && text_of(raw) == word) }
 
 priv fn word_ends(raw: [u8], end: str) -> bool {
     if has_escape(raw) { text_of(raw).ends_with(end) } else { raw.ends_with(end) }
@@ -208,8 +206,13 @@ priv fn is_one_of(word: [u8], list: str) -> bool {
         let plain = text_of(word)
         return !has_escape(plain) && is_one_of(plain, list)
     }
-    for w in list.split(" ") {
-        if word.eq(w) { return true }
+    let all: [u8] = list
+    let n = all.len()
+    let from: u64 = 0
+    while from < n {
+        let to = std.bytes.find_byte(all, from, n, ' ')
+        if word.eq(all[from..to]) { return true }
+        from = to + 1
     }
     false
 }
