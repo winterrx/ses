@@ -348,6 +348,18 @@ pub fn push_clean(mut out: std.bytes.Bytes, d: [u8], one_line: bool) {
     let blank = false
     let i: u64 = 0
     while i < d.len() {
+        // Most text is printable ASCII with single blanks: copy it in one piece.
+        let plain = i
+        while i < d.len() && d[i] >= 32 && d[i] < 127 {
+            let space = d[i] == ' '
+            if one_line && blank && space { break }
+            blank = space
+            i += 1
+        }
+        if i > plain {
+            out.push_bytes(d[plain..i])
+            if i == d.len() { return }
+        }
         let c = d[i]
         if c >= 128 {
             let (scalar, len) = decode_at(d, i)

@@ -70,6 +70,12 @@ test "terminal output has no control codes" {
     let b = std.bytes.Bytes.new()
     push_clean(mut b, "\u{1b}[31mred\u{1b}[0m\n\n  x\u{0}\u{9b}y\u{7f}", true)
     assert b.to_str()? == "red xy"
+    b.clear()
+    push_clean(mut b, " a  b\t c \n\u{e9}  \u{e9} ", true)
+    assert b.to_str()? == " a b c \u{e9} \u{e9} "
+    b.clear()
+    push_clean(mut b, "a  b\t\n", false)
+    assert b.to_str()? == "a  b\t\n"
 }
 
 test "arguments" {
